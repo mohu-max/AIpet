@@ -1,0 +1,25 @@
+# User config, runtime state & crash logs (never commit API keys or personal state)
+config.json
+usage_stats.json
+aipet_crash.log
+
+# User custom pet skins (keep repo copyright-clean)
+assets/skins/
+
+# Build & packaging outputs
+build/
+dist/
+*.egg-info/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments & IDE files
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
