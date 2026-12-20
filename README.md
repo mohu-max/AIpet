@@ -4,6 +4,8 @@
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速上手)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](#方式二从源码运行)
 
+> 📱 **Android 手机版传送门**：[AIpet-Android (安卓移动端)](https://github.com/mohu-max/AIpet-Android)
+
 一款轻量、高颜值的 Windows 桌面 AI 看屏陪玩桌宠：定时观察你的电脑屏幕并用你喜欢的性格随口吐槽、支持主动聊天、开箱即用的离线系统语音、通用 OpenAI 兼容视觉大模型（VLM）与语音合成（TTS），以及可视化立绘换装。
 
 ---
