@@ -20,7 +20,7 @@ import httpx
 import soundfile as sf
 from openai import APIStatusError, OpenAI
 
-from config import TTS_ENGINE_OPENAI, TTS_ENGINE_WINDOWS
+from config import DEFAULT_OAI_TTS_TIMEOUT_SEC, TTS_ENGINE_OPENAI, TTS_ENGINE_WINDOWS
 from url_utils import VoiceFetchResult, fetch_openai_voices, is_local_url, normalize_openai_url
 
 
@@ -604,7 +604,7 @@ class OpenAITTSClient:
         voice: str = "alloy",
         speed: float = 1.0,
         response_format: str = "mp3",
-        timeout_sec: float = 60.0,
+        timeout_sec: float = float(DEFAULT_OAI_TTS_TIMEOUT_SEC),
         emotion: str = "",
         instructions_template: str = "",
     ) -> TTSResult:
@@ -620,6 +620,7 @@ class OpenAITTSClient:
         if fmt not in ("wav", "mp3", "opus", "flac", "aac"):
             fmt = "mp3"
         clamped_speed = max(0.25, min(4.0, float(speed)))
+        timeout_val = max(1.0, float(timeout_sec))
 
         ensure_local_no_proxy()
         raw_key = (api_key or "").strip()
@@ -644,7 +645,7 @@ class OpenAITTSClient:
                 payload["instructions"] = instructions
 
             trust_env = not is_local_url(ep.final_endpoint)
-            with httpx.Client(trust_env=trust_env, timeout=float(timeout_sec), follow_redirects=True) as http:
+            with httpx.Client(trust_env=trust_env, timeout=timeout_val, follow_redirects=True) as http:
                 http_resp = http.post(ep.final_endpoint, headers=headers, json=payload)
                 if instructions and http_resp.status_code in (400, 422):
                     first_code = http_resp.status_code
@@ -671,7 +672,7 @@ class OpenAITTSClient:
                 client = OpenAI(
                     base_url=ep.sdk_base_url,
                     api_key=key,
-                    timeout=float(timeout_sec),
+                    timeout=timeout_val,
                     http_client=http_client,
                 )
                 kwargs: Dict[str, Any] = {
@@ -692,7 +693,7 @@ class OpenAITTSClient:
                     resp = client.audio.speech.create(**kwargs)
                 return resp.read()
 
-            with httpx.Client(trust_env=trust_env, timeout=float(timeout_sec), follow_redirects=True) as hc:
+            with httpx.Client(trust_env=trust_env, timeout=timeout_val, follow_redirects=True) as hc:
                 try:
                     audio_bytes = _sdk_call(hc, instructions)
                 except APIStatusError as exc:
@@ -764,7 +765,7 @@ class TTSRouter:
                 voice=str(oai.get("voice", "alloy")),
                 speed=float(oai.get("speed", 1.0)),
                 response_format=str(oai.get("response_format", "mp3")),
-                timeout_sec=float(oai.get("timeout_sec", 60)),
+                timeout_sec=float(oai.get("timeout_sec", DEFAULT_OAI_TTS_TIMEOUT_SEC)),
                 emotion=emotion,
                 instructions_template=str(oai.get("instructions_template", "")),
             )

@@ -52,6 +52,8 @@ from config import (
     ASSETS_DIR,
     BUILTIN_SKINS_DIR,
     BUNDLE_BUILTIN_SKINS_DIR,
+    PET_SCALE_MAX,
+    PET_SCALE_MIN,
     SKINS_DIR,
 )
 from i18n import t
@@ -65,6 +67,8 @@ BASE_WIN_W = 220
 BASE_WIN_H = 290
 BASE_SPRITE_W = 188
 BASE_SPRITE_H = 232
+# GIF 缩放到 200% 以上（>360x360）时禁用全帧缓存，避免 400% 大尺寸动图占用过多内存
+_GIF_CACHE_ALL_MAX_PIXELS = 360 * 360
 
 
 def list_builtin_skin_files() -> List[Path]:
@@ -457,8 +461,12 @@ class SpeechBubbleWindow(QWidget):
                 y = below_y
                 self._tail_on_bottom = False
             else:
-                y = max(avail.top() + margin, avail.bottom() - h - margin)
+                # 400% 等超大立绘同时占满上下空间时，优先贴合屏幕顶部安全区完整展示气泡
+                y = avail.top() + margin
                 self._tail_on_bottom = True
+
+        x = max(avail.left() + margin, min(x, avail.right() - w - margin))
+        y = max(avail.top() + margin, min(y, avail.bottom() - h - margin))
 
         rel_center = float(pet_center.x() - x)
         min_tail = self._shadow_margin + 24.0
@@ -791,7 +799,7 @@ class PetWindow(QWidget):
     AIpet 前台桌宠浮窗：
     - 无边框、背景全透明、始终置顶、支持左键自由拖拽、双击立刻看屏吐槽；
     - 支持立绘库单图/GIF/WEBP 实时切换 + assets/{state}.* 多状态自动加载 + 内置 Q 版小人兜底；
-    - 支持 30% ~ 200% 实时平滑缩放，脚底锚点防跳动，动效与气泡边距全自适应。
+    - 支持 30% ~ 400% 实时平滑缩放，脚底锚点防跳动，动效与气泡边距全自适应。
     """
 
     chat_message_submitted = Signal(str, bool)
@@ -820,7 +828,7 @@ class PetWindow(QWidget):
         self._exclude_from_capture = exclude_from_capture
         self._applied_exclude: Optional[bool] = None
         self._active_skin = (active_skin or "").strip()
-        self._scale_percent = max(30, min(200, int(scale_percent)))
+        self._scale_percent = max(PET_SCALE_MIN, min(PET_SCALE_MAX, int(scale_percent)))
         self._state = "idle"
         self._state_before_drag = "idle"
         self._is_paused = False
@@ -867,6 +875,11 @@ class PetWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
 
+        self._scale_rebuild_timer = QTimer(self)
+        self._scale_rebuild_timer.setSingleShot(True)
+        self._scale_rebuild_timer.setInterval(45)
+        self._scale_rebuild_timer.timeout.connect(self._on_scale_rebuild_timeout)
+
         ensure_skins_seeded(self._assets_dir, self._skins_dir)
         self.reload_assets()
 
@@ -884,7 +897,7 @@ class PetWindow(QWidget):
         return QSize(max(40, int(round(BASE_SPRITE_W * sf))), max(50, int(round(BASE_SPRITE_H * sf))))
 
     def _head_overlap_px(self) -> int:
-        return max(6, int(round(18 * self.scale_factor)))
+        return max(6, min(int(round(24 * self.scale_factor)), int(round(self.height() * 0.14))))
 
     def _apply_window_size(self, preserve_anchor: bool = True) -> None:
         sf = self.scale_factor
@@ -901,6 +914,19 @@ class PetWindow(QWidget):
         else:
             self.setFixedSize(new_w, new_h)
 
+    @staticmethod
+    def _configure_movie_scale(movie: QMovie, orig_size: QSize, box: QSize) -> None:
+        """按目标立绘框更新 GIF 缩放尺寸，并在超大缩放（>200%）下自动关闭全帧缓存以控制内存占用。"""
+        scaled = _fit_size(orig_size, box.width(), box.height())
+        want_mode = (
+            QMovie.CacheMode.CacheNone
+            if (scaled.width() * scaled.height() > _GIF_CACHE_ALL_MAX_PIXELS)
+            else QMovie.CacheMode.CacheAll
+        )
+        if movie.cacheMode() != want_mode:
+            movie.setCacheMode(want_mode)
+        movie.setScaledSize(scaled)
+
     def _rebuild_scaled_media(self) -> None:
         """按当前缩放比例，从原图高质量重建所有缩放后的静态立绘与 GIF 尺寸。"""
         box = self._sprite_box()
@@ -914,7 +940,7 @@ class PetWindow(QWidget):
 
         for st, movie in self._movies.items():
             orig = self._movie_orig_sizes.get(st, QSize(BASE_SPRITE_W, BASE_SPRITE_H))
-            movie.setScaledSize(_fit_size(orig, box.width(), box.height()))
+            self._configure_movie_scale(movie, orig, box)
 
         if self._skin_raw_pixmap is not None and not self._skin_raw_pixmap.isNull():
             self._skin_scaled_pixmap = self._skin_raw_pixmap.scaled(
@@ -926,18 +952,25 @@ class PetWindow(QWidget):
             self._skin_scaled_pixmap = None
 
         if self._skin_movie is not None:
-            self._skin_movie.setScaledSize(
-                _fit_size(self._skin_movie_orig_size, box.width(), box.height())
-            )
+            self._configure_movie_scale(self._skin_movie, self._skin_movie_orig_size, box)
+
+    def _on_scale_rebuild_timeout(self) -> None:
+        self._rebuild_scaled_media()
+        self.update()
 
     def set_scale_percent(self, percent: int) -> None:
-        clamped = max(30, min(200, int(percent)))
+        clamped = max(PET_SCALE_MIN, min(PET_SCALE_MAX, int(percent)))
         if clamped == self._scale_percent:
             return
         self._scale_percent = clamped
         self._apply_window_size(preserve_anchor=self.isVisible())
-        self._rebuild_scaled_media()
         self._sync_attached_windows()
+        if self.isVisible():
+            # 拖动滑块时防抖重采样，避免 400% 大尺寸连续高频重采样造成卡顿或 GIF 内存尖峰
+            self._scale_rebuild_timer.start()
+        else:
+            self._scale_rebuild_timer.stop()
+            self._rebuild_scaled_media()
         self.update()
 
     def set_active_skin(self, skin_name: str) -> str:
@@ -1029,13 +1062,16 @@ class PetWindow(QWidget):
         if valid_saved:
             self.move(pos_x, pos_y)
         else:
-            default_x = avail.right() - self.width() - 36
+            default_x = max(avail.left() + 8, avail.right() - self.width() - 36)
             default_y = avail.bottom() - self.height() - 24
+            if default_y > avail.bottom() - 80:
+                default_y = avail.bottom() - 80
             self.move(default_x, default_y)
 
     def _clear_media(self) -> None:
         for movie in self._movies.values():
             movie.stop()
+            movie.setFileName("")
             movie.deleteLater()
         self._movies.clear()
         self._movie_orig_sizes.clear()
@@ -1044,6 +1080,7 @@ class PetWindow(QWidget):
 
         if self._skin_movie is not None:
             self._skin_movie.stop()
+            self._skin_movie.setFileName("")
             self._skin_movie.deleteLater()
             self._skin_movie = None
         self._skin_raw_pixmap = None
@@ -1107,6 +1144,7 @@ class PetWindow(QWidget):
                             loaded_desc.append(f"{st}{ext}")
                         break
 
+        self._scale_rebuild_timer.stop()
         self._rebuild_scaled_media()
         self._sync_active_movie()
         self.update()
@@ -1441,13 +1479,7 @@ class PetWindow(QWidget):
         painter.restore()
 
         box = self._sprite_box()
-        draw_pm = pm
-        if pm.width() > box.width() + 4 or pm.height() > box.height() + 4:
-            draw_pm = pm.scaled(
-                box,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
+        target_size = _fit_size(pm.size(), box.width(), box.height())
 
         anchor_x = w / 2.0 + offset_x
         anchor_y = h - 18.0 * sf + offset_y
@@ -1456,11 +1488,21 @@ class PetWindow(QWidget):
         painter.translate(anchor_x, anchor_y)
         painter.rotate(angle)
         painter.scale(scale_x, scale_y)
-        painter.drawPixmap(
-            int(-draw_pm.width() / 2.0),
-            int(-draw_pm.height()),
-            draw_pm,
-        )
+        if abs(pm.width() - target_size.width()) <= 2 and abs(pm.height() - target_size.height()) <= 2:
+            painter.drawPixmap(
+                int(-pm.width() / 2.0),
+                int(-pm.height()),
+                pm,
+            )
+        else:
+            # 拖动缩放滑块防抖过渡帧或 GIF 帧切换瞬间，用 SmoothPixmapTransform 无缝等比贴合立绘框
+            dst = QRectF(
+                -target_size.width() / 2.0,
+                -float(target_size.height()),
+                float(target_size.width()),
+                float(target_size.height()),
+            )
+            painter.drawPixmap(dst, pm, QRectF(pm.rect()))
         painter.restore()
 
     def _draw_state_effects(self, painter: QPainter, t: float, st_t: float) -> None:

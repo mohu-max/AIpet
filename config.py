@@ -38,8 +38,15 @@ BUNDLE_BUILTIN_SKINS_DIR = BUNDLE_DIR / "assets" / "builtin_skins"
 CRASH_LOG_PATH = BASE_DIR / "aipet_crash.log"
 
 APP_NAME = "AIpet"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 GITHUB_REPO = "mohu-max/AIpet"
+
+PET_SCALE_MIN = 30
+PET_SCALE_MAX = 400
+
+DEFAULT_OAI_TTS_TIMEOUT_SEC = 180
+OAI_TTS_TIMEOUT_MIN = 10
+OAI_TTS_TIMEOUT_MAX = 600
 
 TTS_ENGINE_WINDOWS = "windows_tts"
 TTS_ENGINE_OPENAI = "openai_tts"
@@ -104,6 +111,7 @@ OAI_TTS_CHANNEL_KEYS = (
     "speed",
     "response_format",
     "instructions_template",
+    "timeout_sec",
 )
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -147,7 +155,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "speed": 1.0,
             "response_format": "mp3",
             "instructions_template": "",
-            "timeout_sec": 60,
+            "timeout_sec": DEFAULT_OAI_TTS_TIMEOUT_SEC,
         },
     },
     "pet": {
@@ -176,8 +184,30 @@ def _extract_brain_channel(source: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _extract_oai_tts_channel(source: Dict[str, Any]) -> Dict[str, Any]:
+def clamp_pet_scale(value: Any, default: int = 100) -> int:
+    """校验并将桌宠立绘缩放百分比钳制在合法范围（30% ~ 400%）。"""
+    try:
+        num = int(round(float(value)))
+    except Exception:
+        num = default
+    return max(PET_SCALE_MIN, min(PET_SCALE_MAX, num))
+
+
+def clamp_oai_tts_timeout(value: Any, default: int = DEFAULT_OAI_TTS_TIMEOUT_SEC) -> int:
+    """校验并将 OpenAI 兼容 TTS 请求超时时间钳制在合法范围（10 ~ 600 秒）。"""
+    try:
+        num = int(round(float(value)))
+    except Exception:
+        num = default
+    return max(OAI_TTS_TIMEOUT_MIN, min(OAI_TTS_TIMEOUT_MAX, num))
+
+
+def _extract_oai_tts_channel(
+    source: Dict[str, Any],
+    fallback_timeout: int = DEFAULT_OAI_TTS_TIMEOUT_SEC,
+) -> Dict[str, Any]:
     defaults = DEFAULT_CONFIG["tts"]["openai"]
+    raw_timeout = source.get("timeout_sec", fallback_timeout)
     return {
         "base_url": str(source.get("base_url", defaults["base_url"])).strip(),
         "api_key": str(source.get("api_key", defaults["api_key"])).strip(),
@@ -188,6 +218,7 @@ def _extract_oai_tts_channel(source: Dict[str, Any]) -> Dict[str, Any]:
         "instructions_template": str(
             source.get("instructions_template", defaults["instructions_template"])
         ).strip(),
+        "timeout_sec": clamp_oai_tts_timeout(raw_timeout, default=fallback_timeout),
     }
 
 
@@ -241,6 +272,10 @@ class ConfigManager:
             if self._ensure_channels_migrated_locked():
                 migrated = True
 
+            # 校验立绘缩放（30% ~ 400%）与 OpenAI TTS 超时范围（10 ~ 600s）
+            pet = self._data.setdefault("pet", copy.deepcopy(DEFAULT_CONFIG["pet"]))
+            pet["scale_percent"] = clamp_pet_scale(pet.get("scale_percent", 100))
+
             if migrated:
                 try:
                     self.save()
@@ -283,9 +318,17 @@ class ConfigManager:
         # 2. 嘴巴 OpenAI TTS 渠道
         tts = self._data.setdefault("tts", copy.deepcopy(DEFAULT_CONFIG["tts"]))
         oai = tts.setdefault("openai", copy.deepcopy(DEFAULT_CONFIG["tts"]["openai"]))
+        fallback_oai_timeout = clamp_oai_tts_timeout(
+            oai.get("timeout_sec", DEFAULT_OAI_TTS_TIMEOUT_SEC)
+        )
+        oai["timeout_sec"] = fallback_oai_timeout
         t_channels = oai.get("channels")
         if not isinstance(t_channels, dict) or not t_channels:
-            oai["channels"] = {DEFAULT_CHANNEL_NAME: _extract_oai_tts_channel(oai)}
+            oai["channels"] = {
+                DEFAULT_CHANNEL_NAME: _extract_oai_tts_channel(
+                    oai, fallback_timeout=fallback_oai_timeout
+                )
+            }
             oai["active_channel"] = DEFAULT_CHANNEL_NAME
             changed = True
         else:
@@ -295,9 +338,15 @@ class ConfigManager:
                 if not name or not isinstance(cdata, dict):
                     changed = True
                     continue
-                normalized_t[name] = _extract_oai_tts_channel(cdata)
+                normalized_t[name] = _extract_oai_tts_channel(
+                    cdata, fallback_timeout=fallback_oai_timeout
+                )
             if not normalized_t:
-                normalized_t = {DEFAULT_CHANNEL_NAME: _extract_oai_tts_channel(oai)}
+                normalized_t = {
+                    DEFAULT_CHANNEL_NAME: _extract_oai_tts_channel(
+                        oai, fallback_timeout=fallback_oai_timeout
+                    )
+                }
                 changed = True
             oai["channels"] = normalized_t
             if oai.get("active_channel") not in normalized_t:
@@ -339,7 +388,12 @@ class ConfigManager:
                     and isinstance(v, dict)
                     and isinstance(self._data["tts"].get(k), dict)
                 ):
-                    self._data["tts"][k].update(copy.deepcopy(v))
+                    merged = copy.deepcopy(v)
+                    if k == "openai" and "timeout_sec" in merged:
+                        merged["timeout_sec"] = clamp_oai_tts_timeout(merged["timeout_sec"])
+                    self._data["tts"][k].update(merged)
+                elif section == "pet" and k == "scale_percent":
+                    self._data[section][k] = clamp_pet_scale(v)
                 else:
                     self._data[section][k] = copy.deepcopy(v)
             if save:

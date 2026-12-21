@@ -39,7 +39,7 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap  # noq
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon  # noqa: E402
 
 from audio_player import AudioPlayer  # noqa: E402
-from brain_client import BrainClient, MemoryEntry  # noqa: E402
+from brain_client import BrainClient, MemoryEntry, format_local_timestamp  # noqa: E402
 from config import (  # noqa: E402
     APP_NAME,
     APP_VERSION,
@@ -58,6 +58,7 @@ from tts_client import TTSRouter, cleanup_tts_file  # noqa: E402
 from update_checker import UpdateCheckResult, check_for_updates  # noqa: E402
 from url_utils import fetch_openai_models  # noqa: E402
 from usage_tracker import TokenUsage, UsageTracker  # noqa: E402
+from win_native_menu import install_native_edit_context_menu  # noqa: E402
 
 
 def _append_crash_log(context: str, exc_type, exc_value, exc_tb) -> None:
@@ -140,7 +141,7 @@ class RoastPipelineWorker(QThread):
     log_emitted = Signal(str, str)
     stage_changed = Signal(str, str)       # (status_text, pet_state)
     speak_started = Signal(str, str)       # (text, action)
-    speak_finished = Signal(str)           # (spoken_text)
+    speak_finished = Signal(str, str)      # (spoken_text, request_timestamp)
     usage_recorded = Signal(object)        # (TokenUsage)
     cycle_outcome = Signal(str, str)       # ("success"|"skipped"|"cancelled"|"error", detail)
 
@@ -276,14 +277,14 @@ class RoastPipelineWorker(QThread):
                 self.stage_changed.emit("status.speaking", brain_res.action)
                 self.speak_started.emit(brain_res.text, brain_res.action)
                 self.audio_player.play_loaded(loaded)
-                self.speak_finished.emit(brain_res.text)
+                self.speak_finished.emit(brain_res.text, brain_res.request_timestamp)
                 self.cycle_outcome.emit("success", "")
             else:
                 self.log_emitted.emit("INFO", "语音合成已关闭，仅以气泡展示吐槽。")
                 self.stage_changed.emit("status.speaking", brain_res.action)
                 self.speak_started.emit(brain_res.text, brain_res.action)
                 self._cancel_event.wait(timeout=3.2)
-                self.speak_finished.emit(brain_res.text)
+                self.speak_finished.emit(brain_res.text, brain_res.request_timestamp)
                 self.cycle_outcome.emit("success", "")
 
         except Exception as exc:
@@ -348,7 +349,7 @@ class ChatPipelineWorker(QThread):
     log_emitted = Signal(str, str)
     stage_changed = Signal(str, str)
     speak_started = Signal(str, str)
-    speak_finished = Signal(str, str)
+    speak_finished = Signal(str, str, str)  # (user_text, reply_text, request_timestamp)
     usage_recorded = Signal(object)
 
     def __init__(
@@ -485,13 +486,13 @@ class ChatPipelineWorker(QThread):
                 self.stage_changed.emit("status.chat_replying", brain_res.action)
                 self.speak_started.emit(brain_res.text, brain_res.action)
                 self.audio_player.play_loaded(loaded)
-                self.speak_finished.emit(user_text, brain_res.text)
+                self.speak_finished.emit(user_text, brain_res.text, brain_res.request_timestamp)
             else:
                 self.log_emitted.emit("INFO", "[主动对话] 语音合成已关闭，仅以气泡展示回复。")
                 self.stage_changed.emit("status.chat_replying", brain_res.action)
                 self.speak_started.emit(brain_res.text, brain_res.action)
                 self._cancel_event.wait(timeout=3.2)
-                self.speak_finished.emit(user_text, brain_res.text)
+                self.speak_finished.emit(user_text, brain_res.text, brain_res.request_timestamp)
 
         except Exception as exc:
             tb = traceback.format_exc()
@@ -1332,9 +1333,10 @@ class AppController(QObject):
         self.panel.update_usage_stats(snap)
         self.panel.append_log("INFO", "已清零本次会话与今日累计 Token 消耗统计。")
 
-    def _on_roast_speak_finished(self, text: str) -> None:
+    def _on_roast_speak_finished(self, text: str, timestamp: str = "") -> None:
         if text:
-            self._memory.append(MemoryEntry(kind="watch", assistant_text=text))
+            ts = (timestamp or "").strip() or format_local_timestamp()
+            self._memory.append(MemoryEntry(kind="watch", assistant_text=text, timestamp=ts))
             self._persist_memory()
             self._refresh_memory_badge()
         self.pet.set_state("idle")
@@ -1349,10 +1351,16 @@ class AppController(QObject):
         self._sync_pause_ui()
         self._schedule_next_tick()
 
-    def _on_chat_speak_finished(self, user_text: str, reply_text: str) -> None:
+    def _on_chat_speak_finished(self, user_text: str, reply_text: str, timestamp: str = "") -> None:
         if reply_text:
+            ts = (timestamp or "").strip() or format_local_timestamp()
             self._memory.append(
-                MemoryEntry(kind="chat", user_text=user_text, assistant_text=reply_text)
+                MemoryEntry(
+                    kind="chat",
+                    user_text=user_text,
+                    assistant_text=reply_text,
+                    timestamp=ts,
+                )
             )
             self._persist_memory()
             self._refresh_memory_badge()
@@ -1591,6 +1599,7 @@ def main() -> int:
         app = QApplication(sys.argv)
         app.setApplicationName(APP_NAME)
         app.setQuitOnLastWindowClosed(False)
+        install_native_edit_context_menu(app)
 
         controller = AppController(app)
         controller.start()

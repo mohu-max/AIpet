@@ -55,7 +55,12 @@ from config import (
     ConfigManager,
     DEFAULT_CHANNEL_NAME,
     DEFAULT_FORMAT_PROMPT,
+    DEFAULT_OAI_TTS_TIMEOUT_SEC,
     DEFAULT_PRESET_PROMPT,
+    OAI_TTS_TIMEOUT_MAX,
+    OAI_TTS_TIMEOUT_MIN,
+    PET_SCALE_MAX,
+    PET_SCALE_MIN,
     REASONING_EFFORT_OPTIONS,
     SKINS_DIR,
     TTS_ENGINE_OPENAI,
@@ -168,7 +173,7 @@ class ControlPanel(QMainWindow):
     test_tts_requested = Signal(str, str)           # (text, emotion)
     volume_changed = Signal(int)                    # (0~100)
     skin_changed = Signal(str)                      # (skin filename or "")
-    pet_scale_changed = Signal(int)                 # (30~200)
+    pet_scale_changed = Signal(int)                 # (30~400)
     minimized_to_tray = Signal()
     language_changed = Signal(str)                  # ("zh" | "en")
     check_updates_requested = Signal()
@@ -1264,13 +1269,15 @@ class ControlPanel(QMainWindow):
         self.combo_oai_tts_fmt.currentIndexChanged.connect(lambda _: self._schedule_tts_autosave())
         opt_row.addWidget(self.combo_oai_tts_fmt)
 
-        self.lbl_oai_timeout = QLabel(t("brain.field_timeout"))
+        self.lbl_oai_timeout = QLabel(t("tts.oai_field_timeout"))
         self.lbl_oai_timeout.setObjectName("FieldLabel")
         opt_row.addWidget(self.lbl_oai_timeout)
         self.spin_oai_tts_timeout = QSpinBox()
-        self.spin_oai_tts_timeout.setRange(10, 180)
+        self.spin_oai_tts_timeout.setRange(OAI_TTS_TIMEOUT_MIN, OAI_TTS_TIMEOUT_MAX)
+        self.spin_oai_tts_timeout.setValue(DEFAULT_OAI_TTS_TIMEOUT_SEC)
         self.spin_oai_tts_timeout.setSuffix(t("common.unit_sec"))
-        self.spin_oai_tts_timeout.setFixedWidth(92)
+        self.spin_oai_tts_timeout.setToolTip(t("tts.oai_timeout_tip"))
+        self.spin_oai_tts_timeout.setFixedWidth(98)
         install_wheel_guard(self.spin_oai_tts_timeout)
         self.spin_oai_tts_timeout.valueChanged.connect(lambda _: self._schedule_tts_autosave())
         opt_row.addWidget(self.spin_oai_tts_timeout)
@@ -1336,7 +1343,7 @@ class ControlPanel(QMainWindow):
         tool_row.addWidget(self.lbl_pet_scale_field)
 
         self.slider_pet_scale = QSlider(Qt.Orientation.Horizontal)
-        self.slider_pet_scale.setRange(30, 200)
+        self.slider_pet_scale.setRange(PET_SCALE_MIN, PET_SCALE_MAX)
         self.slider_pet_scale.setValue(100)
         install_wheel_guard(self.slider_pet_scale)
         self.slider_pet_scale.valueChanged.connect(self._on_pet_scale_slider_changed)
@@ -1344,7 +1351,7 @@ class ControlPanel(QMainWindow):
 
         self.lbl_pet_scale = QLabel("100%")
         self.lbl_pet_scale.setObjectName("AccentValueLabel")
-        self.lbl_pet_scale.setFixedWidth(48)
+        self.lbl_pet_scale.setFixedWidth(52)
         self.lbl_pet_scale.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         tool_row.addWidget(self.lbl_pet_scale)
 
@@ -1573,10 +1580,9 @@ class ControlPanel(QMainWindow):
             self.combo_oai_tts_channel.blockSignals(False)
 
             self._apply_oai_tts_channel_fields(oai)
-            self.spin_oai_tts_timeout.setValue(int(oai.get("timeout_sec", 60)))
 
             # Page 3: 外观立绘
-            scale_pct = max(30, min(200, int(pet.get("scale_percent", 100))))
+            scale_pct = max(PET_SCALE_MIN, min(PET_SCALE_MAX, int(pet.get("scale_percent", 100))))
             self.slider_pet_scale.setValue(scale_pct)
             self.lbl_pet_scale.setText(f"{scale_pct}%")
         finally:
@@ -1621,6 +1627,11 @@ class ControlPanel(QMainWindow):
         if f_idx >= 0:
             self.combo_oai_tts_fmt.setCurrentIndex(f_idx)
         self.edit_oai_tts_instructions.setText(str(data.get("instructions_template", "")))
+        timeout_val = max(
+            OAI_TTS_TIMEOUT_MIN,
+            min(OAI_TTS_TIMEOUT_MAX, int(data.get("timeout_sec", DEFAULT_OAI_TTS_TIMEOUT_SEC))),
+        )
+        self.spin_oai_tts_timeout.setValue(timeout_val)
         self._update_oai_adv_summary()
         self._update_oai_tts_url_preview()
 
@@ -1643,6 +1654,7 @@ class ControlPanel(QMainWindow):
             "speed": float(self.spin_oai_tts_speed.value()),
             "response_format": self.combo_oai_tts_fmt.currentText(),
             "instructions_template": self.edit_oai_tts_instructions.text().strip(),
+            "timeout_sec": int(self.spin_oai_tts_timeout.value()),
         }
 
     def _save_brain_fields_to_config(self) -> None:
@@ -3020,8 +3032,9 @@ class ControlPanel(QMainWindow):
         self.btn_fetch_oai_tts_voices.setToolTip(t("tts.oai_fetch_voices_tip"))
         self.lbl_oai_speed_fmt.setText(t("tts.oai_field_speed_fmt"))
         self.lbl_oai_fmt.setText(t("tts.oai_field_format"))
-        self.lbl_oai_timeout.setText(t("brain.field_timeout"))
+        self.lbl_oai_timeout.setText(t("tts.oai_field_timeout"))
         self.spin_oai_tts_timeout.setSuffix(t("common.unit_sec"))
+        self.spin_oai_tts_timeout.setToolTip(t("tts.oai_timeout_tip"))
 
         self.card_oai_adv.set_title(t("tts.oai_adv_title"))
         self.lbl_oai_instructions.setText(t("tts.oai_field_instructions"))

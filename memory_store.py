@@ -53,11 +53,13 @@ class MemoryStore:
                 if kind not in ("watch", "chat"):
                     kind = "watch"
                 user_text = str(item.get("user_text", "") or "").strip()
+                timestamp = str(item.get("timestamp", "") or "").strip()
                 loaded.append(
                     MemoryEntry(
                         kind=kind,
                         user_text=user_text,
                         assistant_text=assistant_text,
+                        timestamp=timestamp,
                     )
                 )
             if len(loaded) > self.max_entries:
@@ -74,13 +76,15 @@ class MemoryStore:
                     if not a_txt:
                         continue
                     kind = "chat" if item.kind == "chat" else "watch"
-                    serialized.append(
-                        {
-                            "kind": kind,
-                            "user_text": (item.user_text or "").strip(),
-                            "assistant_text": a_txt,
-                        }
-                    )
+                    entry_dict: Dict[str, str] = {
+                        "kind": kind,
+                        "user_text": (item.user_text or "").strip(),
+                        "assistant_text": a_txt,
+                    }
+                    ts = (item.timestamp or "").strip()
+                    if ts:
+                        entry_dict["timestamp"] = ts
+                    serialized.append(entry_dict)
             if len(serialized) > self.max_entries:
                 serialized = serialized[-self.max_entries :]
             self._write_locked(serialized)

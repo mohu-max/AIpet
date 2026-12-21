@@ -6,6 +6,7 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence
 
 import httpx
@@ -18,6 +19,21 @@ from usage_tracker import TokenUsage, extract_usage_from_response
 VALID_ACTIONS = ("talk", "happy", "tease", "shock")
 VALID_REASONING_EFFORTS = ("low", "medium", "high")
 DEFAULT_MAX_TOKENS = 8192
+
+_WEEKDAY_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+
+def format_local_timestamp(dt: Optional[datetime] = None) -> str:
+    """格式化本地时间戳（精确到分钟并含星期），例如 '2026-12-21 17:46 周一'。"""
+    now = dt if dt is not None else datetime.now()
+    weekday = _WEEKDAY_ZH[now.weekday()]
+    return f"{now.strftime('%Y-%m-%d %H:%M')} {weekday}"
+
+
+def format_current_time_tag(dt: Optional[datetime] = None, timestamp: Optional[str] = None) -> str:
+    """构造追加到最新 user 消息末尾的时间戳标签，严格避免污染 System Prompt 与历史前缀缓存。"""
+    ts = (timestamp or "").strip() or format_local_timestamp(dt)
+    return f"[当前时间: {ts}]"
 
 
 def has_format_instructions(system_prompt: str, format_prompt_text: str = "") -> bool:
@@ -57,19 +73,21 @@ def assemble_system_prompt(
 
 @dataclass
 class MemoryEntry:
-    """单轮交互记忆：区分自动看屏吐槽与用户双向对话。"""
+    """单轮交互记忆：区分自动看屏吐槽与用户双向对话，保留该轮原始时间戳（绝不动态篡改旧记录）。"""
 
     kind: str  # "watch" | "chat"
     assistant_text: str
     user_text: str = ""
+    timestamp: str = ""
 
     def format_line(self, index: int) -> str:
+        ts_prefix = f"[{self.timestamp.strip()}] " if self.timestamp.strip() else ""
         if self.kind == "chat" and self.user_text.strip():
             return (
-                f"{index}. [用户对话] 用户：{self.user_text.strip()} "
+                f"{index}. {ts_prefix}[用户对话] 用户：{self.user_text.strip()} "
                 f"-> [桌宠回复] 桌宠：{self.assistant_text.strip()}"
             )
-        return f"{index}. [自动看屏吐槽] 桌宠：{self.assistant_text.strip()}"
+        return f"{index}. {ts_prefix}[自动看屏吐槽] 桌宠：{self.assistant_text.strip()}"
 
 
 def format_history_block(recent_history: Sequence[Any]) -> str:
@@ -84,8 +102,16 @@ def format_history_block(recent_history: Sequence[Any]) -> str:
             kind = str(item.get("kind", "watch"))
             u_txt = str(item.get("user_text", "")).strip()
             a_txt = str(item.get("assistant_text", "")).strip()
+            ts = str(item.get("timestamp", "") or "").strip()
             if a_txt:
-                lines.append(MemoryEntry(kind=kind, user_text=u_txt, assistant_text=a_txt).format_line(idx))
+                lines.append(
+                    MemoryEntry(
+                        kind=kind,
+                        user_text=u_txt,
+                        assistant_text=a_txt,
+                        timestamp=ts,
+                    ).format_line(idx)
+                )
         elif isinstance(item, str) and item.strip():
             lines.append(f"{idx}. [自动看屏吐槽] 桌宠：{item.strip()}")
     return "\n".join(lines)
@@ -103,6 +129,7 @@ class BrainResult:
     reasoning_chars: int = 0
     usage: TokenUsage = field(default_factory=TokenUsage)
     warnings: List[str] = field(default_factory=list)
+    request_timestamp: str = ""
 
 
 def _strip_thinking_tags(raw: str) -> str:
@@ -463,6 +490,10 @@ class BrainClient:
             system_prompt, format_prompt_text
         )
 
+        # 严格护缓存：当前时间戳仅追加到最新 user 消息末尾，绝不写入 System Prompt 或修改历史记录
+        now_ts = format_local_timestamp()
+        time_tag = format_current_time_tag(timestamp=now_ts)
+
         json_hint = "（严格返回 JSON）" if expect_json else ""
         user_instruction = (
             f"这是用户当前的电脑屏幕截图，请结合画面里的具体内容，用你的口吻简短吐槽或搭话一句{json_hint}。"
@@ -473,6 +504,7 @@ class BrainClient:
                 "\n\n【最近交互记忆（按时间顺序，请保持连贯，绝对不要重复说过的话或同一个梗）】\n"
                 f"{hist_block}"
             )
+        user_instruction += f"\n\n{time_tag}"
 
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": sys_text},
@@ -487,7 +519,7 @@ class BrainClient:
                 ],
             },
         ]
-        return self._invoke_chat_api(
+        result = self._invoke_chat_api(
             messages=messages,
             base_url=base_url,
             api_key=api_key,
@@ -498,6 +530,8 @@ class BrainClient:
             timeout_sec=timeout_sec,
             expect_json=expect_json,
         )
+        result.request_timestamp = now_ts
+        return result
 
     def chat_with_user(
         self,
@@ -537,12 +571,17 @@ class BrainClient:
                 f"{hist_block}"
             )
 
+        # 严格护缓存：当前时间戳仅追加到最新 user 消息末尾，绝不写入 System Prompt 或修改历史记录
+        now_ts = format_local_timestamp()
+        time_tag = format_current_time_tag(timestamp=now_ts)
+
         tail_hint = "（简短口语 1~2 句，严格返回 JSON）" if expect_json else "（简短口语 1~2 句）"
         if image_base64:
             parts.append(
                 f"【用户刚刚主动对你说话（并附带了当前电脑屏幕截图）】\n"
                 f"用户说：{clean_user}\n\n"
-                f"请直接回应用户的话，并结合屏幕画面和最近聊天记录自然接腔{tail_hint}。"
+                f"请直接回应用户的话，并结合屏幕画面和最近聊天记录自然接腔{tail_hint}。\n\n"
+                f"{time_tag}"
             )
             user_content: Any = [
                 {"type": "text", "text": "\n\n".join(parts)},
@@ -555,7 +594,8 @@ class BrainClient:
             parts.append(
                 f"【用户刚刚主动对你说话（纯文本，未附带截图）】\n"
                 f"用户说：{clean_user}\n\n"
-                f"请结合最近聊天记录自然直接地回应用户{tail_hint}。"
+                f"请结合最近聊天记录自然直接地回应用户{tail_hint}。\n\n"
+                f"{time_tag}"
             )
             user_content = "\n\n".join(parts)
 
@@ -563,7 +603,7 @@ class BrainClient:
             {"role": "system", "content": sys_text},
             {"role": "user", "content": user_content},
         ]
-        return self._invoke_chat_api(
+        result = self._invoke_chat_api(
             messages=messages,
             base_url=base_url,
             api_key=api_key,
@@ -574,3 +614,5 @@ class BrainClient:
             timeout_sec=timeout_sec,
             expect_json=expect_json,
         )
+        result.request_timestamp = now_ts
+        return result

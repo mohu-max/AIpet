@@ -266,6 +266,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "tts.oai_fetch_voices_tip": "按 /audio/voices → /voices → /audio/voice/list 顺序智能探测可用音色；无接口时自动填入 OpenAI 通用音色",
         "tts.oai_field_speed_fmt": "语速与格式：",
         "tts.oai_field_format": "响应格式：",
+        "tts.oai_field_timeout": "请求超时：",
+        "tts.oai_timeout_tip": "OpenAI 兼容 TTS 单次请求超时时间（10~600 秒，默认 180 秒；本地慢速推理可调大）",
         "tts.oai_adv_title": "高级设置（情绪指令 instructions 透传）",
         "tts.oai_field_instructions": "情绪指令模板：",
         "tts.oai_instructions_placeholder": "留空表示不传；如填 {emotion} 或 用{emotion}的语气说（自动替换 VLM 情绪词）",
@@ -396,6 +398,13 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "url.note_raw_empty": "请输入有效的 URL（# 前不能为空）",
         "url.note_scheme": "请以 http:// 或 https:// 开头",
         "url.note_raw_ok": "已启用 # 原样请求（不自动补全路径）",
+        # -------------------- Windows 原生输入框右键菜单 --------------------
+        "menu.edit.undo": "撤销(&U)",
+        "menu.edit.cut": "剪切(&T)",
+        "menu.edit.copy": "复制(&C)",
+        "menu.edit.paste": "粘贴(&P)",
+        "menu.edit.delete": "删除(&D)",
+        "menu.edit.select_all": "全选(&A)",
     },
     LANG_EN: {
         # -------------------- General / Window / Sidebar --------------------
@@ -629,6 +638,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "tts.oai_fetch_voices_tip": "Probes /audio/voices → /voices → /audio/voice/list; falls back to standard OpenAI voices",
         "tts.oai_field_speed_fmt": "Speed & Format:",
         "tts.oai_field_format": "Format:",
+        "tts.oai_field_timeout": "Timeout:",
+        "tts.oai_timeout_tip": "Request timeout for OpenAI-compatible TTS (10–600 s, default 180 s; increase for slower local inference)",
         "tts.oai_adv_title": "Advanced (Emotion 'instructions' passthrough)",
         "tts.oai_field_instructions": "Instructions:",
         "tts.oai_instructions_placeholder": "Leave empty to omit; e.g. Speak in a {emotion} tone (replaces VLM emotion)",
@@ -759,6 +770,13 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "url.note_raw_empty": "Enter a valid URL (cannot be empty before #)",
         "url.note_scheme": "Must start with http:// or https://",
         "url.note_raw_ok": "Exact URL mode enabled (#)",
+        # -------------------- Windows Native Edit Context Menu --------------------
+        "menu.edit.undo": "Undo(&U)",
+        "menu.edit.cut": "Cut(&T)",
+        "menu.edit.copy": "Copy(&C)",
+        "menu.edit.paste": "Paste(&P)",
+        "menu.edit.delete": "Delete(&D)",
+        "menu.edit.select_all": "Select All(&A)",
     },
 }
 
