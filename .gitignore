@@ -3,6 +3,11 @@ config.json
 usage_stats.json
 memory.json
 aipet_crash.log
+.env
+.env.*
+*.log
+*.tmp
+*.bak
 
 # User custom pet skins (keep repo copyright-clean)
 assets/skins/
@@ -11,16 +16,23 @@ assets/skins/
 build/
 dist/
 *.egg-info/
+*.zip
+*.7z
 
-# Python caches
+# Python & test caches
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Virtual environments & IDE files
+# Virtual environments, IDE & local Agent config
 .venv/
 venv/
 .idea/
 .vscode/
+.claude/
+CLAUDE.local.md
 .DS_Store
 Thumbs.db
