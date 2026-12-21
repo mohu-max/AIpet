@@ -40,11 +40,22 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon  # noqa: E402
 
 from audio_player import AudioPlayer  # noqa: E402
 from brain_client import BrainClient, MemoryEntry  # noqa: E402
-from config import APP_NAME, ASSETS_DIR, BUNDLE_DIR, CRASH_LOG_PATH, TTS_ENGINE_WINDOWS, ConfigManager  # noqa: E402
+from config import (  # noqa: E402
+    APP_NAME,
+    APP_VERSION,
+    ASSETS_DIR,
+    BUNDLE_DIR,
+    CRASH_LOG_PATH,
+    TTS_ENGINE_WINDOWS,
+    ConfigManager,
+)
 from control_panel import ControlPanel  # noqa: E402
+from i18n import LANG_ZH, set_language, t  # noqa: E402
+from memory_store import MemoryStore  # noqa: E402
 from pet_window import PetWindow  # noqa: E402
 from screen_watcher import CaptureResult, ScreenWatcher  # noqa: E402
 from tts_client import TTSRouter, cleanup_tts_file  # noqa: E402
+from update_checker import UpdateCheckResult, check_for_updates  # noqa: E402
 from url_utils import fetch_openai_models  # noqa: E402
 from usage_tracker import TokenUsage, UsageTracker  # noqa: E402
 
@@ -194,7 +205,7 @@ class RoastPipelineWorker(QThread):
             )
 
             # 2. 大脑识图（VLM）
-            self.stage_changed.emit("大脑思考中…", "think")
+            self.stage_changed.emit("status.thinking", "think")
             brain_res = self.brain_client.analyze_screen(
                 image_base64=cap.image_base64 or "",
                 system_prompt=system_prompt,
@@ -237,7 +248,7 @@ class RoastPipelineWorker(QThread):
             # 3. 嘴巴发声（Windows 系统离线语音 / OpenAI 兼容 TTS）或无声气泡模式
             tts_enabled = bool(tts_cfg.get("enabled", True))
             if tts_enabled:
-                self.stage_changed.emit("合成语音中…", "think")
+                self.stage_changed.emit("status.tts_synth", "think")
                 tts_res = self.tts_router.synthesize_from_config(
                     tts_text=brain_res.text,
                     emotion=brain_res.emotion,
@@ -262,14 +273,14 @@ class RoastPipelineWorker(QThread):
                     f"音频时长 {loaded.duration_sec:.2f}s，音色：{tts_res.used_spk}{instruct_info}）",
                 )
 
-                self.stage_changed.emit("正在吐槽…", brain_res.action)
+                self.stage_changed.emit("status.speaking", brain_res.action)
                 self.speak_started.emit(brain_res.text, brain_res.action)
                 self.audio_player.play_loaded(loaded)
                 self.speak_finished.emit(brain_res.text)
                 self.cycle_outcome.emit("success", "")
             else:
                 self.log_emitted.emit("INFO", "语音合成已关闭，仅以气泡展示吐槽。")
-                self.stage_changed.emit("正在吐槽…", brain_res.action)
+                self.stage_changed.emit("status.speaking", brain_res.action)
                 self.speak_started.emit(brain_res.text, brain_res.action)
                 self._cancel_event.wait(timeout=3.2)
                 self.speak_finished.emit(brain_res.text)
@@ -405,7 +416,7 @@ class ChatPipelineWorker(QThread):
             if self._cancel_event.is_set():
                 return
 
-            self.stage_changed.emit("桌宠思考回复中…", "think")
+            self.stage_changed.emit("status.chat_thinking", "think")
             brain_res = self.brain_client.chat_with_user(
                 user_text=user_text,
                 image_base64=img_b64,
@@ -447,7 +458,7 @@ class ChatPipelineWorker(QThread):
 
             tts_enabled = bool(tts_cfg.get("enabled", True))
             if tts_enabled:
-                self.stage_changed.emit("合成回复语音中…", "think")
+                self.stage_changed.emit("status.chat_tts_synth", "think")
                 tts_res = self.tts_router.synthesize_from_config(
                     tts_text=brain_res.text,
                     emotion=brain_res.emotion,
@@ -471,13 +482,13 @@ class ChatPipelineWorker(QThread):
                     f"时长 {loaded.duration_sec:.2f}s，音色：{tts_res.used_spk}{instruct_info}）",
                 )
 
-                self.stage_changed.emit("桌宠回复中…", brain_res.action)
+                self.stage_changed.emit("status.chat_replying", brain_res.action)
                 self.speak_started.emit(brain_res.text, brain_res.action)
                 self.audio_player.play_loaded(loaded)
                 self.speak_finished.emit(user_text, brain_res.text)
             else:
                 self.log_emitted.emit("INFO", "[主动对话] 语音合成已关闭，仅以气泡展示回复。")
-                self.stage_changed.emit("桌宠回复中…", brain_res.action)
+                self.stage_changed.emit("status.chat_replying", brain_res.action)
                 self.speak_started.emit(brain_res.text, brain_res.action)
                 self._cancel_event.wait(timeout=3.2)
                 self.speak_finished.emit(user_text, brain_res.text)
@@ -659,7 +670,7 @@ class TestTTSWorker(QThread):
     def run(self) -> None:
         try:
             engine = str(self.tts_cfg.get("engine", TTS_ENGINE_WINDOWS))
-            self.stage_changed.emit("测试发声合成中…", "think")
+            self.stage_changed.emit("status.test_tts_synth", "think")
             self.log_emitted.emit("TTS", f"[测试发声/{engine}] 正在请求合成：{self.text}")
             res = self.tts_router.synthesize_from_config(
                 tts_text=self.text,
@@ -678,13 +689,27 @@ class TestTTSWorker(QThread):
                 f"[测试发声/{res.engine}] 合成成功（耗时 {res.elapsed_sec:.2f}s，"
                 f"时长 {loaded.duration_sec:.2f}s，音色：{res.used_spk}{instruct_info}），开始播放。",
             )
-            self.stage_changed.emit("测试播放中…", "talk")
+            self.stage_changed.emit("status.test_tts_playing", "talk")
             self.speak_started.emit(self.text, "talk")
             self.audio_player.play_loaded(loaded)
             self.speak_finished.emit()
         except Exception as exc:
             tb = traceback.format_exc()
             self.log_emitted.emit("ERROR", f"[测试发声] 失败：{exc}\n{tb}")
+
+
+class UpdateCheckWorker(QThread):
+    """后台双源版本更新检测线程（优先国内免翻墙主源，失败自动回退 GitHub Releases）。"""
+
+    result_ready = Signal(object, bool)  # (UpdateCheckResult, manual)
+
+    def __init__(self, manual: bool = False) -> None:
+        super().__init__()
+        self.manual = bool(manual)
+
+    def run(self) -> None:
+        res = check_for_updates(current_version=APP_VERSION)
+        self.result_ready.emit(res, self.manual)
 
 
 # ==================== 主控制器 ====================
@@ -697,15 +722,19 @@ class AppController(QObject):
         super().__init__()
         self.app = app
         self.config_mgr = ConfigManager()
+        ui_cfg = self.config_mgr.get_section("ui")
+        set_language(ui_cfg.get("language", LANG_ZH))
+
         self.screen_watcher = ScreenWatcher()
         self.brain_client = BrainClient()
         self.tts_router = TTSRouter()
         self.usage_tracker = UsageTracker()
+        self.memory_store = MemoryStore()
 
         tts_cfg = self.config_mgr.get_section("tts")
         self.audio_player = AudioPlayer(volume_percent=int(tts_cfg.get("volume", 100)))
 
-        # 严格状态锁、无上限双向对话记忆、高优先级用户对话队列、隐藏与临时挂起状态、连续报错熔断
+        # 严格状态锁、独立持久化的无上限双向对话记忆、高优先级用户对话队列、隐藏与临时挂起状态、连续报错熔断
         self._busy = False
         self._auto_watch = True
         self._pet_hidden = False
@@ -714,9 +743,10 @@ class AppController(QObject):
         self._consecutive_auto_errors: int = 0
         self._tripped_circuit_breaker: bool = False
         self._circuit_breaker_limit: int = 3
-        self._memory: Deque[MemoryEntry] = deque()
+        self._memory: Deque[MemoryEntry] = deque(self.memory_store.load())
         self._pending_chats: Deque[PendingChat] = deque()
         self._shutting_down = False
+        self._last_status_spec: tuple[str, dict, bool, bool] = ("status.idle", {}, False, False)
 
         # 活跃工作线程引用
         self._roast_worker: Optional[RoastPipelineWorker] = None
@@ -730,6 +760,7 @@ class AppController(QObject):
         }
         self._fetch_voices_worker: Optional[FetchVoicesWorker] = None
         self._refresh_win_voices_worker: Optional[RefreshWindowsVoicesWorker] = None
+        self._update_worker: Optional[UpdateCheckWorker] = None
 
         self._watch_timer = QTimer(self)
         self._watch_timer.setSingleShot(True)
@@ -759,56 +790,78 @@ class AppController(QObject):
 
     def _init_tray(self) -> None:
         self.tray = QSystemTrayIcon(self._tray_icon, self)
-        self.tray.setToolTip(f"{APP_NAME} - 桌面 AI 看屏陪玩桌宠")
+        self.tray.setToolTip(t("tray.tooltip", app_name=APP_NAME))
 
         menu = QMenu()
-        self._tray_act_toggle_pet = QAction("🙈 隐藏桌宠", self)
+        self._tray_act_toggle_pet = QAction(t("tray.hide_pet"), self)
         self._tray_act_toggle_pet.triggered.connect(self.toggle_pet_visibility)
         menu.addAction(self._tray_act_toggle_pet)
 
         menu.addSeparator()
 
-        act_chat = QAction("💬 和桌宠说句话", self)
-        act_chat.triggered.connect(self._open_chat_from_tray)
-        menu.addAction(act_chat)
+        self._tray_act_chat = QAction(t("pet.menu_chat"), self)
+        self._tray_act_chat.triggered.connect(self._open_chat_from_tray)
+        menu.addAction(self._tray_act_chat)
 
         menu.addSeparator()
 
-        self._tray_act_roast = QAction("👀 立刻看屏吐槽一次", self)
+        self._tray_act_roast = QAction(t("pet.menu_roast"), self)
         self._tray_act_roast.triggered.connect(self.trigger_manual_roast)
         menu.addAction(self._tray_act_roast)
 
-        self._tray_act_pause = QAction("⏸️ 暂停自动看屏", self)
+        self._tray_act_pause = QAction(t("pet.menu_pause"), self)
         self._tray_act_pause.triggered.connect(self.toggle_auto_watch)
         menu.addAction(self._tray_act_pause)
 
-        act_clear_mem = QAction("🧹 清空当前记忆", self)
-        act_clear_mem.triggered.connect(self.clear_memory)
-        menu.addAction(act_clear_mem)
+        self._tray_act_clear_mem = QAction(t("pet.menu_clear_mem"), self)
+        self._tray_act_clear_mem.triggered.connect(self.clear_memory)
+        menu.addAction(self._tray_act_clear_mem)
 
         menu.addSeparator()
 
-        act_panel = QAction("⚙️ 打开后台控制台", self)
-        act_panel.triggered.connect(self.show_control_panel)
-        menu.addAction(act_panel)
+        self._tray_act_panel = QAction(t("pet.menu_panel"), self)
+        self._tray_act_panel.triggered.connect(self.show_control_panel)
+        menu.addAction(self._tray_act_panel)
 
-        act_summon = QAction("🎯 唤出/复位桌宠位置", self)
-        act_summon.triggered.connect(self.summon_pet)
-        menu.addAction(act_summon)
+        self._tray_act_summon = QAction(t("tray.summon"), self)
+        self._tray_act_summon.triggered.connect(self.summon_pet)
+        menu.addAction(self._tray_act_summon)
 
-        act_reload = QAction("🔄 重新加载桌宠素材", self)
-        act_reload.triggered.connect(self.reload_pet_assets)
-        menu.addAction(act_reload)
+        self._tray_act_reload = QAction(t("tray.reload"), self)
+        self._tray_act_reload.triggered.connect(self.reload_pet_assets)
+        menu.addAction(self._tray_act_reload)
 
         menu.addSeparator()
 
-        act_quit = QAction(f"❌ 退出 {APP_NAME}", self)
-        act_quit.triggered.connect(self.quit_app)
-        menu.addAction(act_quit)
+        self._tray_act_quit = QAction(t("pet.menu_quit", app_name=APP_NAME), self)
+        self._tray_act_quit.triggered.connect(self.quit_app)
+        menu.addAction(self._tray_act_quit)
 
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
+
+    def _retranslate_tray(self) -> None:
+        self.tray.setToolTip(t("tray.tooltip", app_name=APP_NAME))
+        self._tray_act_toggle_pet.setText(t("tray.show_pet") if self._pet_hidden else t("tray.hide_pet"))
+        self._tray_act_chat.setText(t("pet.menu_chat"))
+        self._tray_act_roast.setText(t("pet.menu_roast"))
+        self._tray_act_pause.setText(t("pet.menu_resume") if not self._auto_watch else t("pet.menu_pause"))
+        self._tray_act_clear_mem.setText(t("pet.menu_clear_mem"))
+        self._tray_act_panel.setText(t("pet.menu_panel"))
+        self._tray_act_summon.setText(t("tray.summon"))
+        self._tray_act_reload.setText(t("tray.reload"))
+        self._tray_act_quit.setText(t("pet.menu_quit", app_name=APP_NAME))
+
+    def _set_status_key(self, key: str, paused: bool = False, busy: bool = False, **kwargs) -> None:
+        self._last_status_spec = (key, dict(kwargs), bool(paused), bool(busy))
+        self.panel.set_runtime_status(t(key, **kwargs), paused=paused, busy=busy)
+
+    def _on_language_changed(self, _lang: str) -> None:
+        self.pet.retranslate_ui()
+        self._retranslate_tray()
+        key, kwargs, paused, busy = self._last_status_spec
+        self.panel.set_runtime_status(t(key, **kwargs), paused=paused, busy=busy)
 
     def _connect_signals(self) -> None:
         # 桌宠信号
@@ -841,19 +894,31 @@ class AppController(QObject):
         self.panel.skin_changed.connect(self._on_skin_changed)
         self.panel.pet_scale_changed.connect(self._on_pet_scale_changed)
         self.panel.minimized_to_tray.connect(self._on_minimized_to_tray)
+        self.panel.language_changed.connect(self._on_language_changed)
+        self.panel.check_updates_requested.connect(lambda: self.run_check_updates(manual=True))
 
     def start(self) -> None:
         self.pet.show()
         self.panel.show()
 
-        self.panel.append_log("INFO", f"{APP_NAME} 已启动！")
+        self.panel.append_log("INFO", f"{APP_NAME} v{APP_VERSION} 已启动！")
         self.panel.append_log("INFO", f"素材状态：{self.pet.reload_assets()}")
+        if self._memory:
+            limit = self._get_memory_limit()
+            used = min(len(self._memory), limit) if limit > 0 else 0
+            self.panel.append_log(
+                "INFO",
+                f"已从 memory.json 载入历史记忆（共保存 {len(self._memory)} 轮，当前生效 {used}/{limit} 轮）。",
+            )
         self._refresh_memory_badge()
         self.panel.update_usage_stats(self.usage_tracker.snapshot())
         self._sync_pet_visibility_ui()
 
         # 启动后在后台静默扫描一次本机 Windows 离线语音列表
         self.run_refresh_win_voices(silent=True)
+
+        # 冷启动延迟 1.5s 后台静默检查新版本（失败静默不打扰）
+        QTimer.singleShot(1500, lambda: self.run_check_updates(manual=False))
 
         brain_cfg = self.config_mgr.get_section("brain")
         if not str(brain_cfg.get("api_key", "")).strip():
@@ -863,12 +928,12 @@ class AppController(QObject):
             )
             self._auto_watch = False
             self._sync_pause_ui()
-            self.panel.set_runtime_status("已暂停（待填 API Key）", paused=True, busy=False)
+            self._set_status_key("status.paused_no_key", paused=True, busy=False)
         else:
             self._auto_watch = True
             self._sync_pause_ui()
             self._schedule_next_tick()
-            self.panel.set_runtime_status("自动看屏中", paused=False, busy=False)
+            self._set_status_key("status.auto_watching", paused=False, busy=False)
 
     # ---------------------- 状态与调度 ----------------------
 
@@ -911,14 +976,24 @@ class AppController(QObject):
             return []
         return list(self._memory)[-limit:]
 
+    def _persist_memory(self) -> None:
+        try:
+            self.memory_store.save_entries(self._memory)
+        except Exception as exc:
+            self.panel.append_log("WARN", f"写入 memory.json 失败：{exc}")
+
     def _refresh_memory_badge(self) -> None:
         limit = self._get_memory_limit()
         self.panel.update_memory_count(len(self._memory), limit)
 
     def clear_memory(self) -> None:
         self._memory.clear()
+        try:
+            self.memory_store.clear()
+        except Exception as exc:
+            self.panel.append_log("WARN", f"清空 memory.json 失败：{exc}")
         self._refresh_memory_badge()
-        self.panel.append_log("INFO", "已清空当前短期交互记忆，接下来将作为新话题开始。")
+        self.panel.append_log("INFO", "已清空当前短期交互记忆（内存与 memory.json），接下来将作为新话题开始。")
 
     def _schedule_next_tick(self) -> None:
         self._watch_timer.stop()
@@ -936,22 +1011,30 @@ class AppController(QObject):
     def _sync_pause_ui(self) -> None:
         paused = not self._auto_watch
         self.pet.set_paused_flag(paused)
-        self._tray_act_pause.setText("▶️ 恢复自动看屏" if paused else "⏸️ 暂停自动看屏")
+        self._tray_act_pause.setText(t("pet.menu_resume") if paused else t("pet.menu_pause"))
         if not self._busy:
             if self._pet_hidden:
-                status_text = "桌宠已隐藏（已暂停看屏）" if paused else "桌宠已隐藏"
+                self._set_status_key(
+                    "status.hidden_paused" if paused else "status.hidden",
+                    paused=paused,
+                    busy=False,
+                )
             elif paused and self._tripped_circuit_breaker:
-                status_text = f"已熔断暂停（连续报错 {self._circuit_breaker_limit} 次）"
+                self._set_status_key(
+                    "status.circuit_breaker",
+                    paused=paused,
+                    busy=False,
+                    limit=self._circuit_breaker_limit,
+                )
             else:
-                status_text = "已暂停" if paused else "自动看屏中"
-            self.panel.set_runtime_status(
-                status_text,
-                paused=paused,
-                busy=False,
-            )
+                self._set_status_key(
+                    "status.paused" if paused else "status.auto_watching",
+                    paused=paused,
+                    busy=False,
+                )
 
     def _sync_pet_visibility_ui(self) -> None:
-        self._tray_act_toggle_pet.setText("👻 显示桌宠" if self._pet_hidden else "🙈 隐藏桌宠")
+        self._tray_act_toggle_pet.setText(t("tray.show_pet") if self._pet_hidden else t("tray.hide_pet"))
         self.panel.set_pet_hidden_state(self._pet_hidden)
 
     def _open_chat_from_tray(self) -> None:
@@ -978,8 +1061,8 @@ class AppController(QObject):
         self._sync_pause_ui()
         self.panel.append_log("INFO", "已隐藏桌宠并自动暂停看屏循环，可从系统托盘或控制台顶部按钮随时恢复。")
         self.tray.showMessage(
-            f"{APP_NAME} 已隐藏",
-            "桌宠已隐藏并暂停自动看屏，可从右下角托盘或后台控制台随时恢复。",
+            t("tray.msg_hidden_title", app_name=APP_NAME),
+            t("tray.msg_hidden_body"),
             QSystemTrayIcon.MessageIcon.Information,
             2600,
         )
@@ -1060,22 +1143,23 @@ class AppController(QObject):
         self._watch_timer.stop()
 
         short_err = (detail or "").strip().splitlines()[0][:100] if detail else ""
-        notice = f"连续报错 {threshold} 次，已自动暂停看屏吐槽以防风控"
+        notice = t("tray.msg_cb_notice", limit=threshold)
         log_msg = f"⚠️ {notice}" + (f"（最近错误：{short_err}）" if short_err else "")
         self.panel.append_log("WARN", log_msg)
         self.panel.show_toast(notice, level="warning", duration_ms=4200)
         self.tray.showMessage(
-            f"{APP_NAME} 自动看屏已熔断暂停",
-            f"{notice}。请检查网络、API 余额或本地 TTS 服务后手动重新开启。",
+            t("tray.msg_cb_title", app_name=APP_NAME),
+            t("tray.msg_cb_body", notice=notice),
             QSystemTrayIcon.MessageIcon.Warning,
             4000,
         )
         self._sync_pause_ui()
         if self._busy:
-            self.panel.set_runtime_status(
-                f"已熔断暂停（连续报错 {threshold} 次）",
+            self._set_status_key(
+                "status.circuit_breaker",
                 paused=True,
                 busy=False,
+                limit=threshold,
             )
 
     def _start_roast_cycle(self, force: bool) -> None:
@@ -1090,16 +1174,16 @@ class AppController(QObject):
         if not api_key:
             self.panel.append_log("WARN", "未填写大脑 API Key，无法看屏吐槽。请前往「大脑模型」填写。")
             if force:
-                self.pet.show_bubble("还没填大脑 API Key 呢，右键打开控制台配一下吧~")
+                self.pet.show_bubble(t("pet.bubble_no_key"))
                 self.pet.schedule_bubble_hide(3500)
-                self.panel.show_toast("请先在「大脑模型」填写 API Key", level="warning", duration_ms=2600)
+                self.panel.show_toast(t("brain.toast_need_key"), level="warning", duration_ms=2600)
             else:
                 self._schedule_next_tick()
             return
 
         self._watch_timer.stop()
         self._busy = True
-        self.panel.set_runtime_status("截屏检测中…", paused=not self._auto_watch, busy=True)
+        self._set_status_key("status.capturing", paused=not self._auto_watch, busy=True)
 
         recent = self._get_recent_memory()
         worker = RoastPipelineWorker(
@@ -1151,10 +1235,11 @@ class AppController(QObject):
                 f"当前正在处理/播报上一句语音，已将你的消息加入优先队列（第 {queue_pos} 条），"
                 f"播完后立刻回复：「{clean_text}」",
             )
-            self.panel.set_runtime_status(
-                f"播报中（队列待回复 {queue_pos} 条）",
+            self._set_status_key(
+                "status.chat_queued",
                 paused=not self._auto_watch,
                 busy=True,
+                count=queue_pos,
             )
             if attach_screenshot:
                 brain_cfg = snap.get("brain", {})
@@ -1202,7 +1287,7 @@ class AppController(QObject):
             return
         self._watch_timer.stop()
         self._busy = True
-        self.panel.set_runtime_status("处理主动对话中…", paused=not self._auto_watch, busy=True)
+        self._set_status_key("status.chat_processing", paused=not self._auto_watch, busy=True)
 
         snap = self.config_mgr.snapshot()
         recent = self._get_recent_memory()
@@ -1226,10 +1311,10 @@ class AppController(QObject):
         self._chat_worker = worker
         worker.start()
 
-    def _on_worker_stage(self, status_text: str, pet_state: str) -> None:
+    def _on_worker_stage(self, status_key: str, pet_state: str) -> None:
         if not self._pet_hidden:
             self.pet.set_state(pet_state)
-        self.panel.set_runtime_status(status_text, paused=not self._auto_watch, busy=True)
+        self._set_status_key(status_key, paused=not self._auto_watch, busy=True)
 
     def _on_speak_started(self, text: str, action: str) -> None:
         if self._pet_hidden:
@@ -1250,6 +1335,7 @@ class AppController(QObject):
     def _on_roast_speak_finished(self, text: str) -> None:
         if text:
             self._memory.append(MemoryEntry(kind="watch", assistant_text=text))
+            self._persist_memory()
             self._refresh_memory_badge()
         self.pet.set_state("idle")
         self.pet.schedule_bubble_hide(2000)
@@ -1268,6 +1354,7 @@ class AppController(QObject):
             self._memory.append(
                 MemoryEntry(kind="chat", user_text=user_text, assistant_text=reply_text)
             )
+            self._persist_memory()
             self._refresh_memory_badge()
         self.pet.set_state("idle")
         self.pet.schedule_bubble_hide(2000)
@@ -1337,6 +1424,40 @@ class AppController(QObject):
 
     def _clear_refresh_win_voices_worker(self) -> None:
         self._refresh_win_voices_worker = None
+
+    def run_check_updates(self, manual: bool = False) -> None:
+        if self._shutting_down:
+            return
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        self.panel.set_update_checking(manual=manual)
+        worker = UpdateCheckWorker(manual=manual)
+        worker.result_ready.connect(self._on_update_check_ready)
+        worker.finished.connect(self._clear_update_worker)
+        self._update_worker = worker
+        worker.start()
+
+    def _on_update_check_ready(self, result: object, manual: bool) -> None:
+        if not isinstance(result, UpdateCheckResult):
+            return
+        if result.ok:
+            src_tag = "主源" if result.source == "primary" else "GitHub"
+            if result.has_update:
+                self.panel.append_log(
+                    "INFO",
+                    f"[版本检测/{src_tag}] 发现新版本 v{result.latest_version}（当前 v{result.current_version}）",
+                )
+            elif manual:
+                self.panel.append_log(
+                    "INFO",
+                    f"[版本检测/{src_tag}] 当前已是最新版本 v{result.current_version}。",
+                )
+        elif manual:
+            self.panel.append_log("WARN", f"[版本检测] 检查更新失败：{result.error}")
+        self.panel.show_update_result(result, manual=manual)
+
+    def _clear_update_worker(self) -> None:
+        self._update_worker = None
 
     def run_test_tts(self, text: str, emotion: str) -> None:
         if self._busy:
@@ -1417,8 +1538,8 @@ class AppController(QObject):
 
     def _on_minimized_to_tray(self) -> None:
         self.tray.showMessage(
-            f"{APP_NAME} 仍在后台运行",
-            "控制台已最小化到系统托盘，点击/双击托盘图标或右键桌宠可随时重新打开。",
+            t("tray.msg_minimized_title", app_name=APP_NAME),
+            t("tray.msg_minimized_body"),
             QSystemTrayIcon.MessageIcon.Information,
             2500,
         )
@@ -1447,6 +1568,7 @@ class AppController(QObject):
             self._fetch_models_workers.get("tts"),
             self._fetch_voices_worker,
             self._refresh_win_voices_worker,
+            self._update_worker,
         ):
             if w is not None and w.isRunning():
                 w.wait(1000)

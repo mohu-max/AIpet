@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import html
 import shutil
+import webbrowser
 from collections import deque
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
+    QDesktopServices,
     QKeySequence,
     QMovie,
     QPixmap,
@@ -48,6 +50,7 @@ from PySide6.QtWidgets import (
 
 from config import (
     APP_NAME,
+    APP_VERSION,
     ASSETS_DIR,
     ConfigManager,
     DEFAULT_CHANNEL_NAME,
@@ -59,6 +62,7 @@ from config import (
     TTS_ENGINE_OPTIONS,
     TTS_ENGINE_WINDOWS,
 )
+from i18n import LANG_EN, LANG_ZH, TRANSLATIONS, get_language, normalize_language, set_language, t
 from pet_window import (
     BUILTIN_SKIN_PREFIX,
     SUPPORTED_SKIN_EXTS,
@@ -85,21 +89,20 @@ from ui_widgets import (
     ToggleSwitch,
     install_wheel_guard,
 )
+from update_checker import UpdateCheckResult
 from url_utils import (
     format_endpoint_preview,
     get_openai_voices_cache_key,
     normalize_openai_url,
 )
 
-_NAV_ITEMS = [
-    ("🎭  人设预设", "人设预设", "管理和编辑桌宠的角色提示词（System Prompt），支持多角色一键切换"),
-    ("🧠  大脑模型", "大脑模型", "配置多模态视觉大模型接口、API 渠道方案、思考模式与看屏调度参数"),
-    ("🗣️  嘴巴语音", "嘴巴语音", "切换 Windows 系统离线语音或 OpenAI 兼容 TTS API，支持音色探测、情绪透传与独立音量"),
-    ("🖼️  外观立绘", "外观立绘", "可视化管理桌宠 PNG / GIF / WEBP 立绘素材，实时调节桌宠缩放比例"),
-    ("📊  监控日志", "监控日志", "实时追踪本次会话与今日 Token 消耗统计，并按级别筛选运行日志"),
+_NAV_KEYS = [
+    ("nav.persona", "nav.persona.title", "nav.persona.sub"),
+    ("nav.brain", "nav.brain.title", "nav.brain.sub"),
+    ("nav.tts", "nav.tts.title", "nav.tts.sub"),
+    ("nav.skins", "nav.skins.title", "nav.skins.sub"),
+    ("nav.logs", "nav.logs.title", "nav.logs.sub"),
 ]
-
-WIN_AUTO_VOICE_LABEL = "（自动选择：优先本机中文语音）"
 
 _LOG_COLOR_MAP = {
     "INFO": "#93C5FD",
@@ -111,7 +114,7 @@ _LOG_COLOR_MAP = {
     "SUCCESS": "#4ADE80",
 }
 
-_FORM_LABEL_WIDTH = 104
+_FORM_LABEL_WIDTH = 108
 
 
 class _TabsCompatProxy:
@@ -167,6 +170,8 @@ class ControlPanel(QMainWindow):
     skin_changed = Signal(str)                      # (skin filename or "")
     pet_scale_changed = Signal(int)                 # (30~200)
     minimized_to_tray = Signal()
+    language_changed = Signal(str)                  # ("zh" | "en")
+    check_updates_requested = Signal()
 
     def __init__(self, config_mgr: ConfigManager) -> None:
         super().__init__()
@@ -180,6 +185,11 @@ class ControlPanel(QMainWindow):
         self._pet_hidden = False
         self._runtime_paused = False
         self._runtime_busy = False
+        self._last_usage_date: str = datetime.now().strftime("%Y-%m-%d")
+
+        # 版本更新状态
+        self._update_state: str = "idle"  # "idle" | "checking" | "latest" | "available"
+        self._last_update_result: Optional[UpdateCheckResult] = None
 
         # 人设脏状态跟踪（避免切换预设时误丢未保存改动）
         self._current_preset_name = ""
@@ -192,14 +202,17 @@ class ControlPanel(QMainWindow):
         self._log_entries: Deque[Tuple[str, str, str]] = deque(maxlen=2000)
         self._log_filter_mode: str = "all"  # "all" | "warn_error"
 
-        # 主题与可动态换肤的自定义控件注册表
+        # 主题、语言与可动态换肤的自定义控件注册表
         ui_cfg = self.config_mgr.get_section("ui")
         self._theme: str = normalize_theme_name(ui_cfg.get("theme", THEME_LIGHT))
+        self._lang: str = set_language(ui_cfg.get("language", LANG_ZH))
         self._toggles: List[ToggleSwitch] = []
         self._skin_cards: List[SkinCard] = []
         self._nav_buttons: List[QPushButton] = []
+        self._page_headers: List[Tuple[QLabel, QLabel]] = []
         self._active_tts_engine: str = TTS_ENGINE_WINDOWS
         self._tts_engine_ids: List[str] = [eng_id for eng_id, _ in TTS_ENGINE_OPTIONS]
+        self._win_voices_list: List[Tuple[str, str]] = []  # (name, culture)
 
         # 防抖自动保存定时器（400ms）
         self._brain_autosave_timer = QTimer(self)
@@ -230,7 +243,7 @@ class ControlPanel(QMainWindow):
         # 兼容 main.py 的 self.panel.tabs.setCurrentIndex(...)
         self.tabs = _TabsCompatProxy(self)
 
-        self.setWindowTitle(f"{APP_NAME} 控制台")
+        self.setWindowTitle(t("window.title", app_name=APP_NAME))
         self.resize(1040, 740)
         self.setMinimumSize(860, 600)
 
@@ -243,6 +256,7 @@ class ControlPanel(QMainWindow):
 
         self._apply_theme(self._theme, persist=False, show_toast=False)
         self.load_from_config()
+        self.retranslate_ui()
         self.switch_page(0)
 
     # ---------------------- 控件构造辅助 ----------------------
@@ -280,8 +294,7 @@ class ControlPanel(QMainWindow):
         scroll.setWidget(content)
         return scroll
 
-    @staticmethod
-    def _build_page_header(title: str, subtitle: str) -> Tuple[QWidget, QHBoxLayout]:
+    def _build_page_header(self, title: str, subtitle: str) -> Tuple[QWidget, QHBoxLayout]:
         header = QWidget()
         row = QHBoxLayout(header)
         row.setContentsMargins(0, 0, 0, 4)
@@ -300,6 +313,7 @@ class ControlPanel(QMainWindow):
         lbl_s.setWordWrap(True)
         col.addWidget(lbl_s)
 
+        self._page_headers.append((lbl_t, lbl_s))
         row.addLayout(col, 1)
         return header, row
 
@@ -325,7 +339,15 @@ class ControlPanel(QMainWindow):
             self._notified_tray_once = True
             self.minimized_to_tray.emit()
 
-    # ---------------------- 主题热切换 ----------------------
+    # ---------------------- 主题与语言热切换 ----------------------
+
+    def _update_theme_toggle_text(self) -> None:
+        if self._theme == THEME_DARK:
+            self.btn_theme_toggle.setText(t("sidebar.theme_light"))
+            self.btn_theme_toggle.setToolTip(t("sidebar.theme_tip_to_light"))
+        else:
+            self.btn_theme_toggle.setText(t("sidebar.theme_dark"))
+            self.btn_theme_toggle.setToolTip(t("sidebar.theme_tip_to_dark"))
 
     def _apply_theme(self, theme: str, persist: bool = True, show_toast: bool = False) -> None:
         norm = normalize_theme_name(theme)
@@ -338,10 +360,7 @@ class ControlPanel(QMainWindow):
             card.set_theme(norm)
 
         self._update_status_dot_style()
-        if norm == THEME_DARK:
-            self.btn_theme_toggle.setText("☀️  切换浅色主题")
-        else:
-            self.btn_theme_toggle.setText("🌙  切换深色主题")
+        self._update_theme_toggle_text()
 
         if self.isVisible():
             apply_win11_titlebar_theme(int(self.winId()), norm == THEME_DARK)
@@ -349,11 +368,35 @@ class ControlPanel(QMainWindow):
         if persist:
             self.config_mgr.update_section("ui", {"theme": norm}, save=True)
         if show_toast:
-            self.toast.info("已切换至深色主题" if norm == THEME_DARK else "已切换至浅色主题")
+            self.toast.info(t("toast.theme_dark") if norm == THEME_DARK else t("toast.theme_light"))
 
     def _on_toggle_theme(self) -> None:
         next_theme = THEME_LIGHT if self._theme == THEME_DARK else THEME_DARK
         self._apply_theme(next_theme, persist=True, show_toast=True)
+
+    def _apply_language(self, lang: str, persist: bool = True, show_toast: bool = False) -> None:
+        prev_lang = self._lang
+        norm = set_language(lang)
+        self._lang = norm
+
+        # 若测试发声输入框仍是旧语言默认示例文案，则顺带同步；用户自定义内容绝不覆盖
+        prev_default_text = TRANSLATIONS.get(prev_lang, {}).get("tts.test_text_default", "")
+        prev_default_emo = TRANSLATIONS.get(prev_lang, {}).get("tts.test_emo_default", "")
+        if self.edit_test_tts_text.text().strip() == prev_default_text:
+            self.edit_test_tts_text.setText(t("tts.test_text_default"))
+        if self.edit_test_tts_emo.text().strip() == prev_default_emo:
+            self.edit_test_tts_emo.setText(t("tts.test_emo_default"))
+
+        self.retranslate_ui()
+        if persist:
+            self.config_mgr.update_section("ui", {"language": norm}, save=True)
+        self.language_changed.emit(norm)
+        if show_toast:
+            self.toast.info(t("toast.lang_switched"))
+
+    def _on_toggle_language(self) -> None:
+        next_lang = LANG_EN if self._lang == LANG_ZH else LANG_ZH
+        self._apply_language(next_lang, persist=True, show_toast=True)
 
     # ---------------------- 主布局（左侧导航栏 + 右侧内容栈） ----------------------
 
@@ -379,7 +422,7 @@ class ControlPanel(QMainWindow):
     def _build_sidebar(self) -> QFrame:
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(196)
+        sidebar.setFixedWidth(208)
 
         lay = QVBoxLayout(sidebar)
         lay.setContentsMargins(14, 18, 14, 14)
@@ -394,9 +437,9 @@ class ControlPanel(QMainWindow):
         lbl_brand.setObjectName("BrandTitle")
         brand_col.addWidget(lbl_brand)
 
-        lbl_sub = QLabel("AI 看屏陪玩桌宠")
-        lbl_sub.setObjectName("BrandSub")
-        brand_col.addWidget(lbl_sub)
+        self.lbl_brand_sub = QLabel(t("sidebar.brand_sub"))
+        self.lbl_brand_sub.setObjectName("BrandSub")
+        brand_col.addWidget(self.lbl_brand_sub)
         lay.addLayout(brand_col)
 
         status_pill = QFrame()
@@ -409,7 +452,7 @@ class ControlPanel(QMainWindow):
         self.lbl_status_dot.setFixedSize(8, 8)
         sp_row.addWidget(self.lbl_status_dot)
 
-        self.lbl_status_text = QLabel("待机中")
+        self.lbl_status_text = QLabel(t("status.idle"))
         self.lbl_status_text.setObjectName("StatusText")
         self.lbl_status_text.setWordWrap(True)
         sp_row.addWidget(self.lbl_status_text, 1)
@@ -421,8 +464,8 @@ class ControlPanel(QMainWindow):
         nav_col.setSpacing(4)
 
         self._nav_buttons.clear()
-        for idx, (label, _, _) in enumerate(_NAV_ITEMS):
-            btn = QPushButton(label)
+        for idx, (nav_key, _, _) in enumerate(_NAV_KEYS):
+            btn = QPushButton(t(nav_key))
             btn.setProperty("navItem", "true")
             btn.setProperty("active", "false")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -442,38 +485,49 @@ class ControlPanel(QMainWindow):
 
         watch_row = QHBoxLayout()
         watch_row.setContentsMargins(2, 0, 0, 0)
-        lbl_watch = QLabel("自动看屏")
-        lbl_watch.setObjectName("QuickLabel")
-        watch_row.addWidget(lbl_watch)
+        self.lbl_auto_watch = QLabel(t("sidebar.auto_watch"))
+        self.lbl_auto_watch.setObjectName("QuickLabel")
+        watch_row.addWidget(self.lbl_auto_watch)
         watch_row.addStretch(1)
 
         self.switch_auto_watch = self._register_toggle(checked=True)
-        self.switch_auto_watch.setToolTip("开启或暂停后台定时自动看屏吐槽")
+        self.switch_auto_watch.setToolTip(t("sidebar.auto_watch_tip"))
         self.switch_auto_watch.toggled.connect(self._on_auto_watch_switch_toggled)
         watch_row.addWidget(self.switch_auto_watch)
         q_lay.addLayout(watch_row)
 
-        self.btn_quick_roast = _set_btn_variant(QPushButton("👀 立刻吐槽一次"), "primary")
-        self.btn_quick_roast.setToolTip("立刻截屏并触发一次桌宠吐槽（无视变化阈值）")
+        self.btn_quick_roast = _set_btn_variant(QPushButton(t("sidebar.quick_roast")), "primary")
+        self.btn_quick_roast.setToolTip(t("sidebar.quick_roast_tip"))
         self.btn_quick_roast.clicked.connect(self._on_quick_roast_clicked)
         q_lay.addWidget(self.btn_quick_roast)
 
-        self.btn_toggle_pet_visible = _set_btn_variant(QPushButton("🙈 隐藏桌宠"), "secondary")
-        self.btn_toggle_pet_visible.setToolTip("隐藏或召回桌面小人（隐藏时自动暂停看屏，召回时恢复原状态）")
+        self.btn_toggle_pet_visible = _set_btn_variant(QPushButton(t("sidebar.hide_pet")), "secondary")
+        self.btn_toggle_pet_visible.setToolTip(t("sidebar.hide_pet_tip"))
         self.btn_toggle_pet_visible.clicked.connect(self.toggle_pet_visibility_requested.emit)
         q_lay.addWidget(self.btn_toggle_pet_visible)
 
-        self.btn_summon_pet = _set_btn_variant(QPushButton("🎯 复位桌宠位置"), "ghost")
-        self.btn_summon_pet.setToolTip("重新置顶桌宠并复位到主屏右下角")
+        self.btn_summon_pet = _set_btn_variant(QPushButton(t("sidebar.summon_pet")), "ghost")
+        self.btn_summon_pet.setToolTip(t("sidebar.summon_pet_tip"))
         self.btn_summon_pet.clicked.connect(self._on_summon_pet_clicked)
         q_lay.addWidget(self.btn_summon_pet)
 
         lay.addWidget(quick_box)
 
-        # 4. 最底端浅色/深色主题热切换按钮
-        self.btn_theme_toggle = _set_btn_variant(QPushButton("🌙  切换深色主题"), "ghost")
+        # 4. 最底端主题切换 + 中/EN 语言切换同行紧凑双按钮
+        bottom_row = QHBoxLayout()
+        bottom_row.setContentsMargins(0, 0, 0, 0)
+        bottom_row.setSpacing(6)
+
+        self.btn_theme_toggle = _set_btn_variant(QPushButton(t("sidebar.theme_dark")), "ghost")
         self.btn_theme_toggle.clicked.connect(self._on_toggle_theme)
-        lay.addWidget(self.btn_theme_toggle)
+        bottom_row.addWidget(self.btn_theme_toggle, 1)
+
+        self.btn_lang_toggle = _set_btn_variant(QPushButton(t("sidebar.lang_btn")), "ghost")
+        self.btn_lang_toggle.setToolTip(t("sidebar.lang_tip"))
+        self.btn_lang_toggle.clicked.connect(self._on_toggle_language)
+        bottom_row.addWidget(self.btn_lang_toggle, 1)
+
+        lay.addLayout(bottom_row)
 
         return sidebar
 
@@ -498,39 +552,39 @@ class ControlPanel(QMainWindow):
         root.setContentsMargins(24, 20, 24, 20)
         root.setSpacing(14)
 
-        header, _ = self._build_page_header(_NAV_ITEMS[0][1], _NAV_ITEMS[0][2])
+        header, _ = self._build_page_header(t(_NAV_KEYS[0][1]), t(_NAV_KEYS[0][2]))
         root.addWidget(header)
 
         split = QHBoxLayout()
         split.setSpacing(14)
 
         # 左栏：人设卡片列表
-        left_card = SectionCard("已保存预设")
-        left_card.setFixedWidth(220)
+        self.card_persona_list = SectionCard(t("persona.saved_list"))
+        self.card_persona_list.setFixedWidth(220)
 
-        btn_new = _set_btn_variant(QPushButton("+ 新建预设"), "primary")
-        btn_new.setToolTip("创建一套新的角色人设预设")
-        btn_new.clicked.connect(self._on_new_preset)
-        left_card.body_layout.addWidget(btn_new)
+        self.btn_new_preset = _set_btn_variant(QPushButton(t("persona.new_btn")), "primary")
+        self.btn_new_preset.setToolTip(t("persona.new_btn_tip"))
+        self.btn_new_preset.clicked.connect(self._on_new_preset)
+        self.card_persona_list.body_layout.addWidget(self.btn_new_preset)
 
         self.list_presets = QListWidget()
         self.list_presets.setObjectName("PersonaList")
         self.list_presets.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_presets.itemClicked.connect(self._on_preset_item_clicked)
-        left_card.body_layout.addWidget(self.list_presets, 1)
+        self.card_persona_list.body_layout.addWidget(self.list_presets, 1)
 
         left_actions = QHBoxLayout()
         left_actions.setSpacing(6)
-        self.btn_rename_preset = _set_btn_variant(QPushButton("重命名"), "secondary")
+        self.btn_rename_preset = _set_btn_variant(QPushButton(t("common.rename")), "secondary")
         self.btn_rename_preset.clicked.connect(self._on_rename_preset)
         left_actions.addWidget(self.btn_rename_preset, 1)
 
-        self.btn_del_preset = _set_btn_variant(QPushButton("删除"), "danger")
+        self.btn_del_preset = _set_btn_variant(QPushButton(t("common.delete")), "danger")
         self.btn_del_preset.clicked.connect(self._on_delete_preset)
         left_actions.addWidget(self.btn_del_preset, 1)
-        left_card.body_layout.addLayout(left_actions)
+        self.card_persona_list.body_layout.addLayout(left_actions)
 
-        split.addWidget(left_card)
+        split.addWidget(self.card_persona_list)
 
         # 右栏：沉浸式 System Prompt 编辑器 + 底部输出格式附加模板卡片
         right_col = QVBoxLayout()
@@ -542,40 +596,37 @@ class ControlPanel(QMainWindow):
         editor_top.setContentsMargins(0, 0, 0, 0)
         editor_top.setSpacing(8)
 
-        self.lbl_editor_preset_name = QLabel("当前人设")
+        self.lbl_editor_preset_name = QLabel(t("persona.current_fallback"))
         self.lbl_editor_preset_name.setObjectName("CardTitle")
         editor_top.addWidget(self.lbl_editor_preset_name)
 
-        self.lbl_persona_state = QLabel("已保存")
+        self.lbl_persona_state = QLabel(t("persona.state_saved"))
         self.lbl_persona_state.setObjectName("SavedBadge")
         editor_top.addWidget(self.lbl_persona_state)
 
-        self.lbl_prompt_chars = QLabel("0 字")
+        self.lbl_prompt_chars = QLabel(t("persona.char_count", count=0))
         self.lbl_prompt_chars.setObjectName("HintLabel")
         editor_top.addWidget(self.lbl_prompt_chars)
         editor_top.addStretch(1)
 
-        btn_clone = _set_btn_variant(QPushButton("另存为"), "secondary")
-        btn_clone.setToolTip("将当前编辑内容另存为一套新的人设预设")
-        btn_clone.clicked.connect(self._on_save_as_preset)
-        editor_top.addWidget(btn_clone)
+        self.btn_clone_preset = _set_btn_variant(QPushButton(t("common.save_as")), "secondary")
+        self.btn_clone_preset.setToolTip(t("persona.clone_tip"))
+        self.btn_clone_preset.clicked.connect(self._on_save_as_preset)
+        editor_top.addWidget(self.btn_clone_preset)
 
-        self.btn_save_preset = _set_btn_variant(QPushButton("💾 保存人设"), "primary")
-        self.btn_save_preset.setToolTip("保存当前人设提示词（快捷键 Ctrl+S）")
+        self.btn_save_preset = _set_btn_variant(QPushButton(t("persona.save_btn")), "primary")
+        self.btn_save_preset.setToolTip(t("persona.save_btn_tip"))
         self.btn_save_preset.clicked.connect(self._on_save_current_preset)
         editor_top.addWidget(self.btn_save_preset)
         right_card.body_layout.addLayout(editor_top)
 
-        hint = QLabel(
-            "System Prompt 决定桌宠的性格与吐槽口吻。下方可按需开启「自动附加输出格式要求」，"
-            "无需在每套人设中重复粘贴 JSON 约束。"
-        )
-        hint.setObjectName("HintLabel")
-        hint.setWordWrap(True)
-        right_card.body_layout.addWidget(hint)
+        self.lbl_persona_hint = QLabel(t("persona.hint"))
+        self.lbl_persona_hint.setObjectName("HintLabel")
+        self.lbl_persona_hint.setWordWrap(True)
+        right_card.body_layout.addWidget(self.lbl_persona_hint)
 
         self.edit_prompt = QPlainTextEdit()
-        self.edit_prompt.setPlaceholderText("在此输入 System Prompt……")
+        self.edit_prompt.setPlaceholderText(t("persona.placeholder"))
         self.edit_prompt.textChanged.connect(self._on_prompt_text_changed)
         right_card.body_layout.addWidget(self.edit_prompt, 1)
 
@@ -583,36 +634,31 @@ class ControlPanel(QMainWindow):
 
         # 输出格式要求附加开关与可自定义模板（折叠卡片，默认折叠保持编辑区宽敞）
         self.card_format_prompt = CollapsibleCard(
-            "自动在人设末尾附加输出格式要求",
+            t("persona.format_card_title"),
             expanded=False,
             parent=page,
         )
         self.switch_append_format = self._register_toggle(checked=True)
-        self.switch_append_format.setToolTip(
-            "开启：发送前自动将下方格式要求拼接到人设末尾（若人设中已含【输出格式要求】则自动防重复）；\n"
-            "关闭：严格按人设原文发送，支持模型直接回复纯文本。"
-        )
+        self.switch_append_format.setToolTip(t("persona.format_switch_tip"))
         self.switch_append_format.toggled.connect(self._on_append_format_toggled)
         self.card_format_prompt.add_header_widget(self.switch_append_format)
 
         fmt_top = QHBoxLayout()
         fmt_top.setContentsMargins(0, 0, 0, 0)
         fmt_top.setSpacing(8)
-        fmt_hint = QLabel(
-            "开启时自动以空行追加到 System Prompt 末尾（已有格式要求时防重复）；关闭时按原文直发并兼容纯文本回复。"
-        )
-        fmt_hint.setObjectName("HintLabel")
-        fmt_hint.setWordWrap(True)
-        fmt_top.addWidget(fmt_hint, 1)
+        self.lbl_format_hint = QLabel(t("persona.format_hint"))
+        self.lbl_format_hint.setObjectName("HintLabel")
+        self.lbl_format_hint.setWordWrap(True)
+        fmt_top.addWidget(self.lbl_format_hint, 1)
 
-        self.btn_reset_format_prompt = _set_btn_variant(QPushButton("↺ 恢复默认模板"), "secondary")
+        self.btn_reset_format_prompt = _set_btn_variant(QPushButton(t("persona.format_reset_btn")), "secondary")
         self.btn_reset_format_prompt.clicked.connect(self._on_reset_format_prompt)
         fmt_top.addWidget(self.btn_reset_format_prompt)
         self.card_format_prompt.body_layout.addLayout(fmt_top)
 
         self.edit_format_prompt = QPlainTextEdit()
         self.edit_format_prompt.setFixedHeight(92)
-        self.edit_format_prompt.setPlaceholderText("在此自定义附加到人设末尾的输出格式要求模板……")
+        self.edit_format_prompt.setPlaceholderText(t("persona.format_placeholder"))
         self.edit_format_prompt.textChanged.connect(self._on_format_prompt_text_changed)
         self.card_format_prompt.body_layout.addWidget(self.edit_format_prompt)
 
@@ -630,14 +676,15 @@ class ControlPanel(QMainWindow):
         layout.setContentsMargins(24, 20, 24, 24)
         layout.setSpacing(14)
 
-        header, _ = self._build_page_header(_NAV_ITEMS[1][1], _NAV_ITEMS[1][2])
+        header, _ = self._build_page_header(t(_NAV_KEYS[1][1]), t(_NAV_KEYS[1][2]))
         layout.addWidget(header)
 
         # 卡片 1：API 渠道方案管理
-        card_ch = SectionCard("API 渠道方案", "在多套服务商 / 中转站配置间一键切换，保留各自独立的 Key 与模型参数")
+        self.card_brain_ch = SectionCard(t("brain.ch_card_title"), t("brain.ch_card_sub"))
         ch_row = QHBoxLayout()
         ch_row.setSpacing(8)
-        ch_row.addWidget(_make_field_label("当前渠道："))
+        self.lbl_brain_channel = _make_field_label(t("brain.field_channel"))
+        ch_row.addWidget(self.lbl_brain_channel)
 
         self.combo_brain_channel = QComboBox()
         self.combo_brain_channel.setMinimumWidth(180)
@@ -645,28 +692,28 @@ class ControlPanel(QMainWindow):
         self.combo_brain_channel.currentTextChanged.connect(self._on_brain_channel_changed)
         ch_row.addWidget(self.combo_brain_channel, 1)
 
-        btn_save_bch = _set_btn_variant(QPushButton("保存当前"), "secondary")
-        btn_save_bch.setToolTip("将下方 URL / Key / 模型 / 思考参数同步写入当前渠道")
-        btn_save_bch.clicked.connect(self._on_save_current_brain_channel)
-        ch_row.addWidget(btn_save_bch)
+        self.btn_save_bch = _set_btn_variant(QPushButton(t("common.save_current")), "secondary")
+        self.btn_save_bch.setToolTip(t("brain.btn_save_ch_tip"))
+        self.btn_save_bch.clicked.connect(self._on_save_current_brain_channel)
+        ch_row.addWidget(self.btn_save_bch)
 
-        btn_new_bch = _set_btn_variant(QPushButton("另存为"), "secondary")
-        btn_new_bch.clicked.connect(self._on_save_as_brain_channel)
-        ch_row.addWidget(btn_new_bch)
+        self.btn_new_bch = _set_btn_variant(QPushButton(t("common.save_as")), "secondary")
+        self.btn_new_bch.clicked.connect(self._on_save_as_brain_channel)
+        ch_row.addWidget(self.btn_new_bch)
 
-        btn_rename_bch = _set_btn_variant(QPushButton("重命名"), "secondary")
-        btn_rename_bch.setToolTip("重命名当前选中的大脑 API 渠道方案")
-        btn_rename_bch.clicked.connect(self._on_rename_brain_channel)
-        ch_row.addWidget(btn_rename_bch)
+        self.btn_rename_bch = _set_btn_variant(QPushButton(t("common.rename")), "secondary")
+        self.btn_rename_bch.setToolTip(t("brain.btn_rename_ch_tip"))
+        self.btn_rename_bch.clicked.connect(self._on_rename_brain_channel)
+        ch_row.addWidget(self.btn_rename_bch)
 
-        btn_del_bch = _set_btn_variant(QPushButton("删除"), "danger")
-        btn_del_bch.clicked.connect(self._on_delete_brain_channel)
-        ch_row.addWidget(btn_del_bch)
-        card_ch.body_layout.addLayout(ch_row)
-        layout.addWidget(card_ch)
+        self.btn_del_bch = _set_btn_variant(QPushButton(t("common.delete")), "danger")
+        self.btn_del_bch.clicked.connect(self._on_delete_brain_channel)
+        ch_row.addWidget(self.btn_del_bch)
+        self.card_brain_ch.body_layout.addLayout(ch_row)
+        layout.addWidget(self.card_brain_ch)
 
         # 卡片 2：接口与模型配置
-        card_api = SectionCard("接口与模型配置", "兼容 OpenAI Chat Completions 视觉接口，支持自动补全 /v1 与末尾 # 原样请求")
+        self.card_brain_api = SectionCard(t("brain.api_card_title"), t("brain.api_card_sub"))
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(11)
@@ -676,17 +723,18 @@ class ControlPanel(QMainWindow):
         url_col = QVBoxLayout()
         url_col.setSpacing(4)
         self.edit_base_url = QLineEdit()
-        self.edit_base_url.setPlaceholderText("https://api.openai.com（支持自动补全 /v1，末尾加 # 按原样请求）")
+        self.edit_base_url.setPlaceholderText(t("brain.url_placeholder"))
         self.edit_base_url.textChanged.connect(self._update_brain_url_preview)
         url_col.addWidget(self.edit_base_url)
 
-        self.lbl_brain_url_preview = QLabel("实际请求：https://api.openai.com/v1/chat/completions")
+        self.lbl_brain_url_preview = QLabel("")
         self.lbl_brain_url_preview.setObjectName("UrlPreviewLabel")
         self.lbl_brain_url_preview.setWordWrap(True)
         self.lbl_brain_url_preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         url_col.addWidget(self.lbl_brain_url_preview)
 
-        grid.addWidget(_make_field_label("Base URL："), 0, 0, Qt.AlignmentFlag.AlignTop)
+        self.lbl_brain_base_url = _make_field_label(t("brain.field_base_url"))
+        grid.addWidget(self.lbl_brain_base_url, 0, 0, Qt.AlignmentFlag.AlignTop)
         grid.addLayout(url_col, 0, 1)
 
         # Row 1: API Key + 小眼睛
@@ -697,28 +745,30 @@ class ControlPanel(QMainWindow):
         self.edit_api_key.setPlaceholderText("sk-...")
         key_row.addWidget(self.edit_api_key, 1)
 
-        self.btn_toggle_key = _set_btn_variant(QPushButton("👁 显示"), "secondary")
+        self.btn_toggle_key = _set_btn_variant(QPushButton(t("common.show")), "secondary")
         self.btn_toggle_key.setCheckable(True)
-        self.btn_toggle_key.setFixedWidth(84)
+        self.btn_toggle_key.setFixedWidth(86)
         self.btn_toggle_key.toggled.connect(self._on_toggle_key_visibility)
         key_row.addWidget(self.btn_toggle_key)
 
-        grid.addWidget(_make_field_label("API Key："), 1, 0)
+        self.lbl_brain_api_key = _make_field_label(t("brain.field_api_key"))
+        grid.addWidget(self.lbl_brain_api_key, 1, 0)
         grid.addLayout(key_row, 1, 1)
 
         # Row 2: Model 名称 + 获取模型
         model_row = QHBoxLayout()
         model_row.setSpacing(8)
-        self.combo_brain_model = self._make_searchable_model_combo("gpt-4o-mini（支持直接输入或模糊搜索）")
+        self.combo_brain_model = self._make_searchable_model_combo(t("brain.model_placeholder"))
         self.combo_brain_model.activated.connect(lambda _: self._schedule_brain_autosave())
         model_row.addWidget(self.combo_brain_model, 1)
 
-        self.btn_fetch_brain_models = _set_btn_variant(QPushButton("🔄 获取模型"), "secondary")
-        self.btn_fetch_brain_models.setToolTip("根据当前 Base URL 与 API Key 拉取可用模型列表")
+        self.btn_fetch_brain_models = _set_btn_variant(QPushButton(t("common.fetch_models")), "secondary")
+        self.btn_fetch_brain_models.setToolTip(t("brain.fetch_models_tip"))
         self.btn_fetch_brain_models.clicked.connect(self._on_fetch_brain_models_clicked)
         model_row.addWidget(self.btn_fetch_brain_models)
 
-        grid.addWidget(_make_field_label("Model 名称："), 2, 0)
+        self.lbl_brain_model = _make_field_label(t("brain.field_model"))
+        grid.addWidget(self.lbl_brain_model, 2, 0)
         grid.addLayout(model_row, 2, 1)
 
         # Row 3: Temperature + 思考模式 ToggleSwitch + 思考强度
@@ -734,68 +784,64 @@ class ControlPanel(QMainWindow):
         temp_row.addWidget(self.spin_temp)
 
         temp_row.addSpacing(8)
-        lbl_think = QLabel("思考模式：")
-        lbl_think.setObjectName("FieldLabel")
-        temp_row.addWidget(lbl_think)
+        self.lbl_brain_think = QLabel(t("brain.field_thinking"))
+        self.lbl_brain_think.setObjectName("FieldLabel")
+        temp_row.addWidget(self.lbl_brain_think)
 
         self.switch_thinking_mode = self._register_toggle(checked=False)
-        self.switch_thinking_mode.setToolTip(
-            "开启：启用深度思考（max_tokens=8192 防截断，并按右侧强度传入 reasoning_effort）；\n"
-            '关闭：请求附带 extra_body={"thinking": {"type": "disabled"}} 以降低响应延迟（适配 DeepSeek）。'
-        )
+        self.switch_thinking_mode.setToolTip(t("brain.thinking_tip"))
         self.switch_thinking_mode.toggled.connect(self._on_thinking_mode_toggled)
         temp_row.addWidget(self.switch_thinking_mode)
 
-        self.lbl_thinking_state = QLabel("已关闭")
+        self.lbl_thinking_state = QLabel(t("brain.thinking_off"))
         self.lbl_thinking_state.setObjectName("HintLabel")
-        self.lbl_thinking_state.setFixedWidth(44)
+        self.lbl_thinking_state.setFixedWidth(48)
         temp_row.addWidget(self.lbl_thinking_state)
 
         temp_row.addSpacing(6)
-        self.lbl_reasoning_effort = QLabel("思考强度：")
+        self.lbl_reasoning_effort = QLabel(t("brain.field_effort"))
         self.lbl_reasoning_effort.setObjectName("FieldLabel")
         temp_row.addWidget(self.lbl_reasoning_effort)
 
         self.combo_reasoning_effort = QComboBox()
-        for val, label in REASONING_EFFORT_OPTIONS:
-            self.combo_reasoning_effort.addItem(label, val)
-        self.combo_reasoning_effort.setFixedWidth(124)
+        for val, _ in REASONING_EFFORT_OPTIONS:
+            self.combo_reasoning_effort.addItem(t(f"brain.effort_{val}"), val)
+        self.combo_reasoning_effort.setFixedWidth(134)
         install_wheel_guard(self.combo_reasoning_effort)
         self.combo_reasoning_effort.currentIndexChanged.connect(lambda _: self._schedule_brain_autosave())
         temp_row.addWidget(self.combo_reasoning_effort)
         temp_row.addStretch(1)
 
-        grid.addWidget(_make_field_label("Temperature："), 3, 0)
+        self.lbl_brain_temp = _make_field_label(t("brain.field_temp"))
+        grid.addWidget(self.lbl_brain_temp, 3, 0)
         grid.addLayout(temp_row, 3, 1)
 
-        card_api.body_layout.addLayout(grid)
+        self.card_brain_api.body_layout.addLayout(grid)
 
         # 操作栏
         act_row = QHBoxLayout()
         act_row.setSpacing(10)
-        self.btn_save_brain = _set_btn_variant(QPushButton("💾 保存大脑配置"), "primary")
-        self.btn_save_brain.setToolTip("立即保存当前接口、模型与渠道设置（快捷键 Ctrl+S）")
+        self.btn_save_brain = _set_btn_variant(QPushButton(t("brain.btn_save")), "primary")
+        self.btn_save_brain.setToolTip(t("brain.btn_save_tip"))
         self.btn_save_brain.clicked.connect(self._on_save_brain)
         act_row.addWidget(self.btn_save_brain)
 
-        self.btn_test_vision = _set_btn_variant(QPushButton("🧪 立刻测试识图"), "secondary")
-        self.btn_test_vision.setToolTip("截取当前屏幕并测试大脑识图响应")
+        self.btn_test_vision = _set_btn_variant(QPushButton(t("brain.btn_test")), "secondary")
+        self.btn_test_vision.setToolTip(t("brain.btn_test_tip"))
         self.btn_test_vision.clicked.connect(self._on_test_vision_clicked)
         act_row.addWidget(self.btn_test_vision)
         act_row.addStretch(1)
-        card_api.body_layout.addLayout(act_row)
+        self.card_brain_api.body_layout.addLayout(act_row)
 
         self.vision_result_box = QPlainTextEdit()
         self.vision_result_box.setReadOnly(True)
         self.vision_result_box.setMaximumHeight(124)
-        self.vision_result_box.setPlaceholderText(
-            "点击「立刻测试识图」将截取当前屏幕并调用大脑 API，返回台词与 Token 统计会显示在此处……"
-        )
-        card_api.body_layout.addWidget(self.vision_result_box)
-        layout.addWidget(card_api)
+        self.vision_result_box.setPlaceholderText(t("brain.test_placeholder"))
+        self.card_brain_api.body_layout.addWidget(self.vision_result_box)
+        layout.addWidget(self.card_brain_api)
 
         # 卡片 3：折叠式看屏循环与画面变化检测设置
-        self.card_watch_adv = CollapsibleCard("看屏循环与画面变化检测设置", expanded=False)
+        self.card_watch_adv = CollapsibleCard(t("brain.adv_card_title"), expanded=False)
         w_grid = QGridLayout()
         w_grid.setHorizontalSpacing(12)
         w_grid.setVerticalSpacing(11)
@@ -809,7 +855,7 @@ class ControlPanel(QMainWindow):
         install_wheel_guard(self.slider_interval)
         self.spin_interval = QSpinBox()
         self.spin_interval.setRange(5, 120)
-        self.spin_interval.setSuffix(" 秒")
+        self.spin_interval.setSuffix(t("common.unit_sec"))
         self.spin_interval.setFixedWidth(92)
         install_wheel_guard(self.spin_interval)
         self.slider_interval.valueChanged.connect(self.spin_interval.setValue)
@@ -817,7 +863,8 @@ class ControlPanel(QMainWindow):
         self.spin_interval.valueChanged.connect(self._on_watch_param_changed)
         iv_row.addWidget(self.slider_interval, 1)
         iv_row.addWidget(self.spin_interval)
-        w_grid.addWidget(_make_field_label("截屏间隔："), 0, 0)
+        self.lbl_watch_interval = _make_field_label(t("brain.field_interval"))
+        w_grid.addWidget(self.lbl_watch_interval, 0, 0)
         w_grid.addLayout(iv_row, 0, 1)
 
         # 画面压缩宽度 & JPEG 质量
@@ -832,9 +879,9 @@ class ControlPanel(QMainWindow):
         self.spin_max_width.valueChanged.connect(lambda _: self._schedule_brain_autosave())
         img_row.addWidget(self.spin_max_width)
 
-        lbl_jq = QLabel("JPEG 质量：")
-        lbl_jq.setObjectName("FieldLabel")
-        img_row.addWidget(lbl_jq)
+        self.lbl_watch_jq = QLabel(t("brain.field_jpeg"))
+        self.lbl_watch_jq.setObjectName("FieldLabel")
+        img_row.addWidget(self.lbl_watch_jq)
 
         self.spin_jpeg_quality = QSpinBox()
         self.spin_jpeg_quality.setRange(35, 95)
@@ -843,7 +890,8 @@ class ControlPanel(QMainWindow):
         self.spin_jpeg_quality.valueChanged.connect(lambda _: self._schedule_brain_autosave())
         img_row.addWidget(self.spin_jpeg_quality)
         img_row.addStretch(1)
-        w_grid.addWidget(_make_field_label("画面压缩："), 1, 0)
+        self.lbl_watch_compress = _make_field_label(t("brain.field_compress"))
+        w_grid.addWidget(self.lbl_watch_compress, 1, 0)
         w_grid.addLayout(img_row, 1, 1)
 
         # 变化检测阈值
@@ -859,11 +907,12 @@ class ControlPanel(QMainWindow):
         self.spin_diff_threshold.valueChanged.connect(self._on_watch_param_changed)
         diff_row.addWidget(self.spin_diff_threshold)
 
-        diff_hint = QLabel("画面明显变化比例低于该阈值时跳过请求，省钱防复读")
-        diff_hint.setObjectName("HintLabel")
-        diff_row.addWidget(diff_hint)
+        self.lbl_diff_hint = QLabel(t("brain.diff_hint"))
+        self.lbl_diff_hint.setObjectName("HintLabel")
+        diff_row.addWidget(self.lbl_diff_hint)
         diff_row.addStretch(1)
-        w_grid.addWidget(_make_field_label("变化阈值："), 2, 0)
+        self.lbl_watch_diff = _make_field_label(t("brain.field_diff"))
+        w_grid.addWidget(self.lbl_watch_diff, 2, 0)
         w_grid.addLayout(diff_row, 2, 1)
 
         # 短期记忆条数 + 清空记忆 + 请求超时
@@ -871,35 +920,36 @@ class ControlPanel(QMainWindow):
         mem_row.setSpacing(8)
         self.spin_memory_size = QSpinBox()
         self.spin_memory_size.setRange(0, 999999)
-        self.spin_memory_size.setSuffix(" 轮")
-        self.spin_memory_size.setMinimumWidth(104)
-        self.spin_memory_size.setToolTip("传给大脑模型的最近交互轮数（0 表示关闭记忆，无上限）")
+        self.spin_memory_size.setSuffix(t("common.unit_rounds"))
+        self.spin_memory_size.setMinimumWidth(108)
+        self.spin_memory_size.setToolTip(t("brain.memory_tip"))
         install_wheel_guard(self.spin_memory_size)
         self.spin_memory_size.valueChanged.connect(self._on_memory_spin_changed)
         mem_row.addWidget(self.spin_memory_size)
 
-        self.btn_clear_memory = _set_btn_variant(QPushButton("🧹 清空记忆"), "secondary")
+        self.btn_clear_memory = _set_btn_variant(QPushButton(t("brain.btn_clear_mem")), "secondary")
         self.btn_clear_memory.clicked.connect(self._on_clear_memory_clicked)
         mem_row.addWidget(self.btn_clear_memory)
 
-        self.lbl_memory_count = QLabel("已缓存 0 / 8 轮")
+        self.lbl_memory_count = QLabel(t("brain.mem_cached", used=0, limit=8))
         self.lbl_memory_count.setObjectName("HintLabel")
         mem_row.addWidget(self.lbl_memory_count)
 
         mem_row.addSpacing(10)
-        lbl_to = QLabel("超时：")
-        lbl_to.setObjectName("FieldLabel")
-        mem_row.addWidget(lbl_to)
+        self.lbl_watch_timeout = QLabel(t("brain.field_timeout"))
+        self.lbl_watch_timeout.setObjectName("FieldLabel")
+        mem_row.addWidget(self.lbl_watch_timeout)
 
         self.spin_brain_timeout = QSpinBox()
         self.spin_brain_timeout.setRange(10, 180)
-        self.spin_brain_timeout.setSuffix(" 秒")
+        self.spin_brain_timeout.setSuffix(t("common.unit_sec"))
         self.spin_brain_timeout.setFixedWidth(92)
         install_wheel_guard(self.spin_brain_timeout)
         self.spin_brain_timeout.valueChanged.connect(lambda _: self._schedule_brain_autosave())
         mem_row.addWidget(self.spin_brain_timeout)
         mem_row.addStretch(1)
-        w_grid.addWidget(_make_field_label("短期记忆："), 3, 0)
+        self.lbl_watch_memory = _make_field_label(t("brain.field_memory"))
+        w_grid.addWidget(self.lbl_watch_memory, 3, 0)
         w_grid.addLayout(mem_row, 3, 1)
 
         # 防自拍入镜
@@ -909,11 +959,12 @@ class ControlPanel(QMainWindow):
         self.switch_exclude_capture.toggled.connect(lambda _: self._schedule_brain_autosave())
         cap_row.addWidget(self.switch_exclude_capture)
 
-        cap_hint = QLabel("截屏时自动隐身桌宠与气泡（Windows 防自拍入镜）")
-        cap_hint.setObjectName("HintLabel")
-        cap_row.addWidget(cap_hint)
+        self.lbl_cap_hint = QLabel(t("brain.exclude_hint"))
+        self.lbl_cap_hint.setObjectName("HintLabel")
+        cap_row.addWidget(self.lbl_cap_hint)
         cap_row.addStretch(1)
-        w_grid.addWidget(_make_field_label("防自拍入镜："), 4, 0)
+        self.lbl_watch_exclude = _make_field_label(t("brain.field_exclude"))
+        w_grid.addWidget(self.lbl_watch_exclude, 4, 0)
         w_grid.addLayout(cap_row, 4, 1)
 
         self.card_watch_adv.body_layout.addLayout(w_grid)
@@ -930,27 +981,24 @@ class ControlPanel(QMainWindow):
         layout.setContentsMargins(24, 20, 24, 24)
         layout.setSpacing(14)
 
-        header, _ = self._build_page_header(_NAV_ITEMS[2][1], _NAV_ITEMS[2][2])
+        header, _ = self._build_page_header(t(_NAV_KEYS[2][1]), t(_NAV_KEYS[2][2]))
         layout.addWidget(header)
 
         # 卡片 1：全局语音与引擎切换
-        card_common = SectionCard(
-            "全局语音与引擎",
-            "默认使用 Windows 系统离线语音开箱即用，随时可切换至 OpenAI 兼容 TTS API 获得高拟真音色",
-        )
+        self.card_tts_common = SectionCard(t("tts.common_title"), t("tts.common_sub"))
 
         sw_wrap = QWidget()
         sw_lay = QHBoxLayout(sw_wrap)
         sw_lay.setContentsMargins(0, 0, 0, 0)
         sw_lay.setSpacing(8)
-        lbl_tts_en = QLabel("启用语音合成")
-        lbl_tts_en.setObjectName("FieldLabel")
-        sw_lay.addWidget(lbl_tts_en)
+        self.lbl_tts_en = QLabel(t("tts.enable_label"))
+        self.lbl_tts_en.setObjectName("FieldLabel")
+        sw_lay.addWidget(self.lbl_tts_en)
         self.switch_tts_enabled = self._register_toggle(checked=True)
-        self.switch_tts_enabled.setToolTip("关闭后仅弹气泡展示台词，不触发语音合成")
+        self.switch_tts_enabled.setToolTip(t("tts.enable_tip"))
         self.switch_tts_enabled.toggled.connect(self._on_tts_enabled_toggled)
         sw_lay.addWidget(self.switch_tts_enabled)
-        card_common.add_header_widget(sw_wrap)
+        self.card_tts_common.add_header_widget(sw_wrap)
 
         c_grid = QGridLayout()
         c_grid.setHorizontalSpacing(12)
@@ -959,11 +1007,12 @@ class ControlPanel(QMainWindow):
 
         # 引擎下拉切换框
         self.combo_tts_engine = QComboBox()
-        for eng_id, eng_label in TTS_ENGINE_OPTIONS:
-            self.combo_tts_engine.addItem(eng_label, eng_id)
+        for eng_id, _ in TTS_ENGINE_OPTIONS:
+            self.combo_tts_engine.addItem(self._tts_engine_display_label(eng_id), eng_id)
         install_wheel_guard(self.combo_tts_engine)
         self.combo_tts_engine.currentIndexChanged.connect(self._on_tts_engine_combo_changed)
-        c_grid.addWidget(_make_field_label("TTS 引擎："), 0, 0)
+        self.lbl_tts_engine = _make_field_label(t("tts.field_engine"))
+        c_grid.addWidget(self.lbl_tts_engine, 0, 0)
         c_grid.addWidget(self.combo_tts_engine, 0, 1)
 
         # 独立音量滑块
@@ -982,35 +1031,37 @@ class ControlPanel(QMainWindow):
         self.lbl_volume_pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         vol_row.addWidget(self.lbl_volume_pct)
 
-        c_grid.addWidget(_make_field_label("语音音量："), 1, 0)
+        self.lbl_tts_volume = _make_field_label(t("tts.field_volume"))
+        c_grid.addWidget(self.lbl_tts_volume, 1, 0)
         c_grid.addLayout(vol_row, 1, 1)
 
         # 快捷试听条
         test_row = QHBoxLayout()
         test_row.setSpacing(8)
-        self.edit_test_tts_text = QLineEdit("你好呀！语音测试正常，我准备好陪你看屏幕啦！")
-        self.edit_test_tts_text.setPlaceholderText("输入要试听的测试台词……")
+        self.edit_test_tts_text = QLineEdit(t("tts.test_text_default"))
+        self.edit_test_tts_text.setPlaceholderText(t("tts.test_text_placeholder"))
         test_row.addWidget(self.edit_test_tts_text, 3)
 
-        self.edit_test_tts_emo = QLineEdit("俏皮调侃")
-        self.edit_test_tts_emo.setPlaceholderText("情绪词")
+        self.edit_test_tts_emo = QLineEdit(t("tts.test_emo_default"))
+        self.edit_test_tts_emo.setPlaceholderText(t("tts.test_emo_placeholder"))
         self.edit_test_tts_emo.setFixedWidth(104)
         test_row.addWidget(self.edit_test_tts_emo)
 
-        self.btn_test_tts = _set_btn_variant(QPushButton("🔊 测试发声"), "primary")
+        self.btn_test_tts = _set_btn_variant(QPushButton(t("tts.btn_test")), "primary")
         self.btn_test_tts.clicked.connect(self._on_test_tts_clicked)
         test_row.addWidget(self.btn_test_tts)
 
-        self.btn_save_tts = _set_btn_variant(QPushButton("💾 保存配置"), "secondary")
-        self.btn_save_tts.setToolTip("立即保存当前 TTS 配置（快捷键 Ctrl+S）")
+        self.btn_save_tts = _set_btn_variant(QPushButton(t("tts.btn_save")), "secondary")
+        self.btn_save_tts.setToolTip(t("tts.btn_save_tip"))
         self.btn_save_tts.clicked.connect(self._on_save_tts)
         test_row.addWidget(self.btn_save_tts)
 
-        c_grid.addWidget(_make_field_label("快速试听："), 2, 0)
+        self.lbl_tts_quick_test = _make_field_label(t("tts.field_quick_test"))
+        c_grid.addWidget(self.lbl_tts_quick_test, 2, 0)
         c_grid.addLayout(test_row, 2, 1)
 
-        card_common.body_layout.addLayout(c_grid)
-        layout.addWidget(card_common)
+        self.card_tts_common.body_layout.addLayout(c_grid)
+        layout.addWidget(self.card_tts_common)
 
         # 引擎专属配置栈（仅当前页决定高度，避免空白）
         self.tts_stack = QStackedWidget()
@@ -1027,10 +1078,7 @@ class ControlPanel(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(14)
 
-        card = SectionCard(
-            "Windows 系统语音 (离线兜底)",
-            "调用本机已安装的 Windows 系统语音包离线合成，免 API Key、零费用、不占显存",
-        )
+        self.card_tts_win = SectionCard(t("tts.win_card_title"), t("tts.win_card_sub"))
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(11)
@@ -1041,17 +1089,18 @@ class ControlPanel(QMainWindow):
         voice_row.setSpacing(8)
         self.combo_win_voice = QComboBox()
         self.combo_win_voice.setMinimumWidth(220)
-        self.combo_win_voice.addItem(WIN_AUTO_VOICE_LABEL, "")
+        self.combo_win_voice.addItem(t("tts.win_auto_voice"), "")
         install_wheel_guard(self.combo_win_voice)
         self.combo_win_voice.currentIndexChanged.connect(lambda _: self._schedule_tts_autosave())
         voice_row.addWidget(self.combo_win_voice, 1)
 
-        self.btn_refresh_win_voices = _set_btn_variant(QPushButton("🔄 刷新系统音色"), "secondary")
-        self.btn_refresh_win_voices.setToolTip("扫描本机 Windows 已安装的离线中文/英文语音包")
+        self.btn_refresh_win_voices = _set_btn_variant(QPushButton(t("tts.win_btn_refresh")), "secondary")
+        self.btn_refresh_win_voices.setToolTip(t("tts.win_btn_refresh_tip"))
         self.btn_refresh_win_voices.clicked.connect(self._on_refresh_win_voices_clicked)
         voice_row.addWidget(self.btn_refresh_win_voices)
 
-        grid.addWidget(_make_field_label("系统音色："), 0, 0)
+        self.lbl_win_voice = _make_field_label(t("tts.win_field_voice"))
+        grid.addWidget(self.lbl_win_voice, 0, 0)
         grid.addLayout(voice_row, 0, 1)
 
         # 语速滑块 (-5 ~ +5)
@@ -1066,29 +1115,27 @@ class ControlPanel(QMainWindow):
         self.slider_win_rate.valueChanged.connect(self._on_win_rate_slider_changed)
         rate_row.addWidget(self.slider_win_rate, 1)
 
-        self.lbl_win_rate = QLabel("0（标准）")
+        self.lbl_win_rate = QLabel(self._format_win_rate_label(0))
         self.lbl_win_rate.setObjectName("AccentValueLabel")
-        self.lbl_win_rate.setFixedWidth(74)
+        self.lbl_win_rate.setFixedWidth(84)
         self.lbl_win_rate.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         rate_row.addWidget(self.lbl_win_rate)
 
-        btn_reset_rate = _set_btn_variant(QPushButton("重置 0"), "ghost")
-        btn_reset_rate.clicked.connect(lambda: self.slider_win_rate.setValue(0))
-        rate_row.addWidget(btn_reset_rate)
+        self.btn_reset_win_rate = _set_btn_variant(QPushButton(t("tts.win_btn_reset_rate")), "ghost")
+        self.btn_reset_win_rate.clicked.connect(lambda: self.slider_win_rate.setValue(0))
+        rate_row.addWidget(self.btn_reset_win_rate)
 
-        grid.addWidget(_make_field_label("朗读语速："), 1, 0)
+        self.lbl_win_rate_field = _make_field_label(t("tts.win_field_rate"))
+        grid.addWidget(self.lbl_win_rate_field, 1, 0)
         grid.addLayout(rate_row, 1, 1)
 
-        tip = QLabel(
-            "💡 离线语音会渲染为临时 WAV 后由统一播放器发声，完美支持独立音量与气泡精准同步；"
-            "如需更自然或二次元克隆音色，可在上方下拉框切换至「OpenAI 兼容 TTS API」。"
-        )
-        tip.setObjectName("OkHintLabel")
-        tip.setWordWrap(True)
-        grid.addWidget(tip, 2, 1)
+        self.lbl_win_tip = QLabel(t("tts.win_tip"))
+        self.lbl_win_tip.setObjectName("OkHintLabel")
+        self.lbl_win_tip.setWordWrap(True)
+        grid.addWidget(self.lbl_win_tip, 2, 1)
 
-        card.body_layout.addLayout(grid)
-        lay.addWidget(card)
+        self.card_tts_win.body_layout.addLayout(grid)
+        lay.addWidget(self.card_tts_win)
         return page
 
     def _build_tts_page_openai(self) -> QWidget:
@@ -1098,13 +1145,11 @@ class ControlPanel(QMainWindow):
         lay.setSpacing(14)
 
         # 卡片 2：OpenAI TTS 渠道方案
-        card_ch = SectionCard(
-            "OpenAI TTS 渠道方案",
-            "兼容 OpenAI / 硅基流动 / Kokoro-FastAPI / FishSpeech / 本地 CosyVoice OpenAI API 等服务",
-        )
+        self.card_oai_ch = SectionCard(t("tts.oai_ch_title"), t("tts.oai_ch_sub"))
         ch_row = QHBoxLayout()
         ch_row.setSpacing(8)
-        ch_row.addWidget(_make_field_label("当前渠道："))
+        self.lbl_oai_channel = _make_field_label(t("brain.field_channel"))
+        ch_row.addWidget(self.lbl_oai_channel)
 
         self.combo_oai_tts_channel = QComboBox()
         self.combo_oai_tts_channel.setMinimumWidth(175)
@@ -1112,27 +1157,27 @@ class ControlPanel(QMainWindow):
         self.combo_oai_tts_channel.currentTextChanged.connect(self._on_oai_tts_channel_changed)
         ch_row.addWidget(self.combo_oai_tts_channel, 1)
 
-        btn_save_tch = _set_btn_variant(QPushButton("保存当前"), "secondary")
-        btn_save_tch.clicked.connect(self._on_save_current_oai_tts_channel)
-        ch_row.addWidget(btn_save_tch)
+        self.btn_save_tch = _set_btn_variant(QPushButton(t("common.save_current")), "secondary")
+        self.btn_save_tch.clicked.connect(self._on_save_current_oai_tts_channel)
+        ch_row.addWidget(self.btn_save_tch)
 
-        btn_new_tch = _set_btn_variant(QPushButton("另存为"), "secondary")
-        btn_new_tch.clicked.connect(self._on_save_as_oai_tts_channel)
-        ch_row.addWidget(btn_new_tch)
+        self.btn_new_tch = _set_btn_variant(QPushButton(t("common.save_as")), "secondary")
+        self.btn_new_tch.clicked.connect(self._on_save_as_oai_tts_channel)
+        ch_row.addWidget(self.btn_new_tch)
 
-        btn_rename_tch = _set_btn_variant(QPushButton("重命名"), "secondary")
-        btn_rename_tch.setToolTip("重命名当前选中的 OpenAI TTS 渠道方案")
-        btn_rename_tch.clicked.connect(self._on_rename_oai_tts_channel)
-        ch_row.addWidget(btn_rename_tch)
+        self.btn_rename_tch = _set_btn_variant(QPushButton(t("common.rename")), "secondary")
+        self.btn_rename_tch.setToolTip(t("tts.oai_btn_rename_tip"))
+        self.btn_rename_tch.clicked.connect(self._on_rename_oai_tts_channel)
+        ch_row.addWidget(self.btn_rename_tch)
 
-        btn_del_tch = _set_btn_variant(QPushButton("删除"), "danger")
-        btn_del_tch.clicked.connect(self._on_delete_oai_tts_channel)
-        ch_row.addWidget(btn_del_tch)
-        card_ch.body_layout.addLayout(ch_row)
-        lay.addWidget(card_ch)
+        self.btn_del_tch = _set_btn_variant(QPushButton(t("common.delete")), "danger")
+        self.btn_del_tch.clicked.connect(self._on_delete_oai_tts_channel)
+        ch_row.addWidget(self.btn_del_tch)
+        self.card_oai_ch.body_layout.addLayout(ch_row)
+        lay.addWidget(self.card_oai_ch)
 
         # 卡片 3：OpenAI 兼容 TTS 接口配置
-        card_api = SectionCard("OpenAI 兼容 TTS 接口配置")
+        self.card_oai_api = SectionCard(t("tts.oai_api_title"))
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(11)
@@ -1141,65 +1186,61 @@ class ControlPanel(QMainWindow):
         url_col = QVBoxLayout()
         url_col.setSpacing(4)
         self.edit_oai_tts_url = QLineEdit()
-        self.edit_oai_tts_url.setPlaceholderText(
-            "https://api.openai.com/v1（支持自动补全 /v1，末尾加 # 按原样请求）"
-        )
+        self.edit_oai_tts_url.setPlaceholderText(t("tts.oai_url_placeholder"))
         self.edit_oai_tts_url.textChanged.connect(self._update_oai_tts_url_preview)
         url_col.addWidget(self.edit_oai_tts_url)
 
-        self.lbl_oai_tts_url_preview = QLabel("实际请求：https://api.openai.com/v1/audio/speech")
+        self.lbl_oai_tts_url_preview = QLabel("")
         self.lbl_oai_tts_url_preview.setObjectName("UrlPreviewLabel")
         self.lbl_oai_tts_url_preview.setWordWrap(True)
         self.lbl_oai_tts_url_preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         url_col.addWidget(self.lbl_oai_tts_url_preview)
-        grid.addWidget(_make_field_label("Base URL："), 0, 0, Qt.AlignmentFlag.AlignTop)
+        self.lbl_oai_url = _make_field_label(t("brain.field_base_url"))
+        grid.addWidget(self.lbl_oai_url, 0, 0, Qt.AlignmentFlag.AlignTop)
         grid.addLayout(url_col, 0, 1)
 
         key_row = QHBoxLayout()
         key_row.setSpacing(8)
         self.edit_oai_tts_key = QLineEdit()
         self.edit_oai_tts_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.edit_oai_tts_key.setPlaceholderText("sk-...（本地免鉴权服务可留空）")
+        self.edit_oai_tts_key.setPlaceholderText(t("tts.oai_key_placeholder"))
         key_row.addWidget(self.edit_oai_tts_key, 1)
 
-        self.btn_toggle_oai_key = _set_btn_variant(QPushButton("👁 显示"), "secondary")
+        self.btn_toggle_oai_key = _set_btn_variant(QPushButton(t("common.show")), "secondary")
         self.btn_toggle_oai_key.setCheckable(True)
-        self.btn_toggle_oai_key.setFixedWidth(84)
+        self.btn_toggle_oai_key.setFixedWidth(86)
         self.btn_toggle_oai_key.toggled.connect(self._on_toggle_oai_key_visibility)
         key_row.addWidget(self.btn_toggle_oai_key)
-        grid.addWidget(_make_field_label("API Key："), 1, 0)
+        self.lbl_oai_key = _make_field_label(t("brain.field_api_key"))
+        grid.addWidget(self.lbl_oai_key, 1, 0)
         grid.addLayout(key_row, 1, 1)
 
         model_row = QHBoxLayout()
         model_row.setSpacing(8)
-        self.combo_oai_tts_model = self._make_searchable_model_combo(
-            "tts-1 / gpt-4o-mini-tts / FunAudioLLM/CosyVoice2-0.5B（支持模糊搜索）"
-        )
+        self.combo_oai_tts_model = self._make_searchable_model_combo(t("tts.oai_model_placeholder"))
         self.combo_oai_tts_model.activated.connect(lambda _: self._schedule_tts_autosave())
         model_row.addWidget(self.combo_oai_tts_model, 1)
 
-        self.btn_fetch_oai_tts_models = _set_btn_variant(QPushButton("🔄 获取模型"), "secondary")
-        self.btn_fetch_oai_tts_models.setToolTip("拉取服务商模型列表，优先置顶语音相关模型")
+        self.btn_fetch_oai_tts_models = _set_btn_variant(QPushButton(t("common.fetch_models")), "secondary")
+        self.btn_fetch_oai_tts_models.setToolTip(t("tts.oai_fetch_models_tip"))
         self.btn_fetch_oai_tts_models.clicked.connect(self._on_fetch_oai_tts_models_clicked)
         model_row.addWidget(self.btn_fetch_oai_tts_models)
-        grid.addWidget(_make_field_label("Model："), 2, 0)
+        self.lbl_oai_model = _make_field_label(t("tts.oai_field_model"))
+        grid.addWidget(self.lbl_oai_model, 2, 0)
         grid.addLayout(model_row, 2, 1)
 
         voice_row = QHBoxLayout()
         voice_row.setSpacing(8)
-        self.combo_oai_tts_voice = self._make_searchable_model_combo(
-            "alloy / nova / shimmer（支持直接输入或模糊搜索）"
-        )
+        self.combo_oai_tts_voice = self._make_searchable_model_combo(t("tts.oai_voice_placeholder"))
         self.combo_oai_tts_voice.activated.connect(lambda _: self._schedule_tts_autosave())
         voice_row.addWidget(self.combo_oai_tts_voice, 1)
 
-        self.btn_fetch_oai_tts_voices = _set_btn_variant(QPushButton("🔄 获取音色"), "secondary")
-        self.btn_fetch_oai_tts_voices.setToolTip(
-            "按 /audio/voices → /voices → /audio/voice/list 顺序智能探测可用音色；无接口时自动填入 OpenAI 通用音色"
-        )
+        self.btn_fetch_oai_tts_voices = _set_btn_variant(QPushButton(t("tts.oai_btn_fetch_voices")), "secondary")
+        self.btn_fetch_oai_tts_voices.setToolTip(t("tts.oai_fetch_voices_tip"))
         self.btn_fetch_oai_tts_voices.clicked.connect(self._on_fetch_oai_tts_voices_clicked)
         voice_row.addWidget(self.btn_fetch_oai_tts_voices)
-        grid.addWidget(_make_field_label("Voice："), 3, 0)
+        self.lbl_oai_voice = _make_field_label(t("tts.oai_field_voice"))
+        grid.addWidget(self.lbl_oai_voice, 3, 0)
         grid.addLayout(voice_row, 3, 1)
 
         opt_row = QHBoxLayout()
@@ -1213,9 +1254,9 @@ class ControlPanel(QMainWindow):
         self.spin_oai_tts_speed.valueChanged.connect(lambda _: self._schedule_tts_autosave())
         opt_row.addWidget(self.spin_oai_tts_speed)
 
-        lbl_fmt = QLabel("响应格式：")
-        lbl_fmt.setObjectName("FieldLabel")
-        opt_row.addWidget(lbl_fmt)
+        self.lbl_oai_fmt = QLabel(t("tts.oai_field_format"))
+        self.lbl_oai_fmt.setObjectName("FieldLabel")
+        opt_row.addWidget(self.lbl_oai_fmt)
         self.combo_oai_tts_fmt = QComboBox()
         self.combo_oai_tts_fmt.addItems(["mp3", "wav", "opus", "flac"])
         self.combo_oai_tts_fmt.setFixedWidth(92)
@@ -1223,45 +1264,42 @@ class ControlPanel(QMainWindow):
         self.combo_oai_tts_fmt.currentIndexChanged.connect(lambda _: self._schedule_tts_autosave())
         opt_row.addWidget(self.combo_oai_tts_fmt)
 
-        lbl_ot = QLabel("超时：")
-        lbl_ot.setObjectName("FieldLabel")
-        opt_row.addWidget(lbl_ot)
+        self.lbl_oai_timeout = QLabel(t("brain.field_timeout"))
+        self.lbl_oai_timeout.setObjectName("FieldLabel")
+        opt_row.addWidget(self.lbl_oai_timeout)
         self.spin_oai_tts_timeout = QSpinBox()
         self.spin_oai_tts_timeout.setRange(10, 180)
-        self.spin_oai_tts_timeout.setSuffix(" 秒")
+        self.spin_oai_tts_timeout.setSuffix(t("common.unit_sec"))
         self.spin_oai_tts_timeout.setFixedWidth(92)
         install_wheel_guard(self.spin_oai_tts_timeout)
         self.spin_oai_tts_timeout.valueChanged.connect(lambda _: self._schedule_tts_autosave())
         opt_row.addWidget(self.spin_oai_tts_timeout)
         opt_row.addStretch(1)
-        grid.addWidget(_make_field_label("语速与格式："), 4, 0)
+        self.lbl_oai_speed_fmt = _make_field_label(t("tts.oai_field_speed_fmt"))
+        grid.addWidget(self.lbl_oai_speed_fmt, 4, 0)
         grid.addLayout(opt_row, 4, 1)
 
-        card_api.body_layout.addLayout(grid)
-        lay.addWidget(card_api)
+        self.card_oai_api.body_layout.addLayout(grid)
+        lay.addWidget(self.card_oai_api)
 
         # 卡片 4：折叠式高级设置：情绪指令 instructions 透传
-        self.card_oai_adv = CollapsibleCard("高级设置（情绪指令 instructions 透传）", expanded=False)
+        self.card_oai_adv = CollapsibleCard(t("tts.oai_adv_title"), expanded=False)
         adv_grid = QGridLayout()
         adv_grid.setHorizontalSpacing(12)
         adv_grid.setVerticalSpacing(8)
         adv_grid.setColumnStretch(1, 1)
 
         self.edit_oai_tts_instructions = QLineEdit()
-        self.edit_oai_tts_instructions.setPlaceholderText(
-            "留空表示不传；如填 {emotion} 或 用{emotion}的语气说（自动替换 VLM 情绪词）"
-        )
+        self.edit_oai_tts_instructions.setPlaceholderText(t("tts.oai_instructions_placeholder"))
         self.edit_oai_tts_instructions.textChanged.connect(self._on_oai_instructions_changed)
-        adv_grid.addWidget(_make_field_label("情绪指令模板："), 0, 0)
+        self.lbl_oai_instructions = _make_field_label(t("tts.oai_field_instructions"))
+        adv_grid.addWidget(self.lbl_oai_instructions, 0, 0)
         adv_grid.addWidget(self.edit_oai_tts_instructions, 0, 1)
 
-        inst_hint = QLabel(
-            "适配 gpt-4o-mini-tts 及支持 instructions 字段的本地/云端 OpenAI 兼容 TTS 接口；"
-            "若目标渠道不支持并返回 400/422，会自动移除该字段重试并记录 WARN。"
-        )
-        inst_hint.setObjectName("HintLabel")
-        inst_hint.setWordWrap(True)
-        adv_grid.addWidget(inst_hint, 1, 1)
+        self.lbl_oai_inst_hint = QLabel(t("tts.oai_instructions_hint"))
+        self.lbl_oai_inst_hint.setObjectName("HintLabel")
+        self.lbl_oai_inst_hint.setWordWrap(True)
+        adv_grid.addWidget(self.lbl_oai_inst_hint, 1, 1)
 
         self.card_oai_adv.body_layout.addLayout(adv_grid)
         lay.addWidget(self.card_oai_adv)
@@ -1275,27 +1313,27 @@ class ControlPanel(QMainWindow):
         layout.setContentsMargins(24, 20, 24, 24)
         layout.setSpacing(14)
 
-        header, _ = self._build_page_header(_NAV_ITEMS[3][1], _NAV_ITEMS[3][2])
+        header, _ = self._build_page_header(t(_NAV_KEYS[3][1]), t(_NAV_KEYS[3][2]))
         layout.addWidget(header)
 
         # 顶部工具卡片：导入 + 缩放滑块 + 重置 + 刷新
-        card_tools = SectionCard("立绘操作与缩放", "支持透明 PNG / 动态 GIF / WEBP，拖动滑块可实时预览缩放")
+        self.card_skin_tools = SectionCard(t("skins.tools_title"), t("skins.tools_sub"))
         tool_row = QHBoxLayout()
         tool_row.setSpacing(10)
 
-        btn_import = _set_btn_variant(QPushButton("➕ 导入立绘"), "primary")
-        btn_import.setToolTip("单选或多选 .png / .gif / .webp 导入到立绘库并立即启用")
-        btn_import.clicked.connect(self._on_import_skins)
-        tool_row.addWidget(btn_import)
+        self.btn_import_skins = _set_btn_variant(QPushButton(t("skins.btn_import")), "primary")
+        self.btn_import_skins.setToolTip(t("skins.btn_import_tip"))
+        self.btn_import_skins.clicked.connect(self._on_import_skins)
+        tool_row.addWidget(self.btn_import_skins)
 
-        btn_refresh = _set_btn_variant(QPushButton("🔄 刷新立绘库"), "secondary")
-        btn_refresh.clicked.connect(self._on_manual_refresh_skins)
-        tool_row.addWidget(btn_refresh)
+        self.btn_refresh_skins = _set_btn_variant(QPushButton(t("skins.btn_refresh")), "secondary")
+        self.btn_refresh_skins.clicked.connect(self._on_manual_refresh_skins)
+        tool_row.addWidget(self.btn_refresh_skins)
 
         tool_row.addSpacing(10)
-        lbl_scale = QLabel("桌宠缩放：")
-        lbl_scale.setObjectName("FieldLabel")
-        tool_row.addWidget(lbl_scale)
+        self.lbl_pet_scale_field = QLabel(t("skins.field_scale"))
+        self.lbl_pet_scale_field.setObjectName("FieldLabel")
+        tool_row.addWidget(self.lbl_pet_scale_field)
 
         self.slider_pet_scale = QSlider(Qt.Orientation.Horizontal)
         self.slider_pet_scale.setRange(30, 200)
@@ -1310,21 +1348,21 @@ class ControlPanel(QMainWindow):
         self.lbl_pet_scale.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         tool_row.addWidget(self.lbl_pet_scale)
 
-        btn_reset_scale = _set_btn_variant(QPushButton("重置 100%"), "secondary")
-        btn_reset_scale.clicked.connect(self._on_reset_pet_scale)
-        tool_row.addWidget(btn_reset_scale)
+        self.btn_reset_scale = _set_btn_variant(QPushButton(t("skins.btn_reset_scale")), "secondary")
+        self.btn_reset_scale.clicked.connect(self._on_reset_pet_scale)
+        tool_row.addWidget(self.btn_reset_scale)
 
-        card_tools.body_layout.addLayout(tool_row)
-        layout.addWidget(card_tools)
+        self.card_skin_tools.body_layout.addLayout(tool_row)
+        layout.addWidget(self.card_skin_tools)
 
         # 下方立绘卡片墙
-        card_wall = SectionCard(
-            "立绘库（点击任意卡片立即切换）",
-            f"目录：{SKINS_DIR} · 选择「多状态目录 (assets/)」可按 idle/talk/happy/think 自动切图",
+        self.card_skin_wall = SectionCard(
+            t("skins.wall_title"),
+            t("skins.wall_sub", path=SKINS_DIR),
         )
         self.skin_flow_container = FlowContainer(h_spacing=14, v_spacing=14)
-        card_wall.body_layout.addWidget(self.skin_flow_container)
-        layout.addWidget(card_wall)
+        self.card_skin_wall.body_layout.addWidget(self.skin_flow_container)
+        layout.addWidget(self.card_skin_wall)
         layout.addStretch(1)
 
         return self._make_scroll_page(container)
@@ -1334,30 +1372,30 @@ class ControlPanel(QMainWindow):
     def _build_page_logs(self) -> QWidget:
         page = QWidget()
         root = QVBoxLayout(page)
-        root.setContentsMargins(24, 20, 24, 20)
-        root.setSpacing(14)
+        root.setContentsMargins(24, 20, 24, 18)
+        root.setSpacing(12)
 
-        header, _ = self._build_page_header(_NAV_ITEMS[4][1], _NAV_ITEMS[4][2])
+        header, _ = self._build_page_header(t(_NAV_KEYS[4][1]), t(_NAV_KEYS[4][2]))
         root.addWidget(header)
 
         # 顶部并排 2 张 KPI 统计卡片
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(14)
 
-        self.kpi_session = KpiCard("本次会话消耗")
+        self.kpi_session = KpiCard(t("logs.kpi_session"))
         kpi_row.addWidget(self.kpi_session, 1)
 
-        self.kpi_today = KpiCard("今日累计消耗")
-        self.btn_reset_usage = _set_btn_variant(QPushButton("🔄 重置统计"), "ghost")
-        self.btn_reset_usage.setToolTip("清零本次会话与今日累计 Token 消耗统计")
+        self.kpi_today = KpiCard(t("logs.kpi_today"))
+        self.btn_reset_usage = _set_btn_variant(QPushButton(t("logs.btn_reset_usage")), "ghost")
+        self.btn_reset_usage.setToolTip(t("logs.btn_reset_usage_tip"))
         self.btn_reset_usage.clicked.connect(self._on_reset_usage_clicked)
         self.kpi_today.header_right.addWidget(self.btn_reset_usage)
         kpi_row.addWidget(self.kpi_today, 1)
 
         root.addLayout(kpi_row)
 
-        # 下方终端日志卡片
-        log_card = SectionCard("实时运行日志")
+        # 中部终端日志卡片
+        self.card_logs = SectionCard(t("logs.card_title"))
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
@@ -1369,14 +1407,14 @@ class ControlPanel(QMainWindow):
         flt_lay.setContentsMargins(3, 3, 3, 3)
         flt_lay.setSpacing(3)
 
-        self.btn_filter_all = QPushButton("全部日志")
+        self.btn_filter_all = QPushButton(t("logs.filter_all"))
         self.btn_filter_all.setProperty("segment", "true")
         self.btn_filter_all.setProperty("selected", "true")
         self.btn_filter_all.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_filter_all.clicked.connect(lambda: self._set_log_filter("all"))
         flt_lay.addWidget(self.btn_filter_all)
 
-        self.btn_filter_warn = QPushButton("仅警告与错误")
+        self.btn_filter_warn = QPushButton(t("logs.filter_warn"))
         self.btn_filter_warn.setProperty("segment", "true")
         self.btn_filter_warn.setProperty("selected", "false")
         self.btn_filter_warn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1385,32 +1423,71 @@ class ControlPanel(QMainWindow):
         bar.addWidget(flt_frame)
 
         bar.addSpacing(10)
-        lbl_as = QLabel("自动滚动")
-        lbl_as.setObjectName("FieldLabel")
-        bar.addWidget(lbl_as)
+        self.lbl_autoscroll = QLabel(t("logs.autoscroll"))
+        self.lbl_autoscroll.setObjectName("FieldLabel")
+        bar.addWidget(self.lbl_autoscroll)
 
         self.switch_autoscroll = self._register_toggle(checked=True)
         bar.addWidget(self.switch_autoscroll)
 
         bar.addStretch(1)
 
-        btn_copy = _set_btn_variant(QPushButton("📋 复制全部"), "secondary")
-        btn_copy.clicked.connect(self._on_copy_logs)
-        bar.addWidget(btn_copy)
+        self.btn_copy_logs = _set_btn_variant(QPushButton(t("logs.btn_copy")), "secondary")
+        self.btn_copy_logs.clicked.connect(self._on_copy_logs)
+        bar.addWidget(self.btn_copy_logs)
 
-        btn_clear = _set_btn_variant(QPushButton("🧹 清空日志"), "ghost")
-        btn_clear.clicked.connect(self._on_clear_logs)
-        bar.addWidget(btn_clear)
+        self.btn_clear_logs = _set_btn_variant(QPushButton(t("logs.btn_clear")), "ghost")
+        self.btn_clear_logs.clicked.connect(self._on_clear_logs)
+        bar.addWidget(self.btn_clear_logs)
 
-        log_card.body_layout.addLayout(bar)
+        self.card_logs.body_layout.addLayout(bar)
 
         self.log_view = QPlainTextEdit()
         self.log_view.setObjectName("MonoBox")
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(2000)
-        log_card.body_layout.addWidget(self.log_view, 1)
+        self.card_logs.body_layout.addWidget(self.log_view, 1)
 
-        root.addWidget(log_card, 1)
+        root.addWidget(self.card_logs, 1)
+
+        # 底部：新版本更新推送通知栏
+        self.update_banner = QFrame()
+        self.update_banner.setObjectName("UpdateBanner")
+        self.update_banner.setProperty("hasUpdate", "false")
+        ub_row = QHBoxLayout(self.update_banner)
+        ub_row.setContentsMargins(14, 10, 14, 10)
+        ub_row.setSpacing(10)
+
+        self.lbl_update_badge = QLabel(t("update.current_badge", version=APP_VERSION))
+        self.lbl_update_badge.setObjectName("UpdateVersionBadge")
+        ub_row.addWidget(self.lbl_update_badge)
+
+        ub_text_col = QVBoxLayout()
+        ub_text_col.setContentsMargins(0, 0, 0, 0)
+        ub_text_col.setSpacing(2)
+
+        self.lbl_update_title = QLabel(t("update.idle_text"))
+        self.lbl_update_title.setObjectName("UpdateTitleLabel")
+        ub_text_col.addWidget(self.lbl_update_title)
+
+        self.lbl_update_notes = QLabel("")
+        self.lbl_update_notes.setObjectName("UpdateNotesLabel")
+        self.lbl_update_notes.hide()
+        ub_text_col.addWidget(self.lbl_update_notes)
+
+        ub_row.addLayout(ub_text_col, 1)
+
+        self.btn_check_updates = _set_btn_variant(QPushButton(t("update.btn_check")), "secondary")
+        self.btn_check_updates.clicked.connect(self._on_check_updates_clicked)
+        ub_row.addWidget(self.btn_check_updates)
+
+        self.btn_download_update = _set_btn_variant(QPushButton(t("update.btn_download")), "primary")
+        self.btn_download_update.clicked.connect(self._on_download_update_clicked)
+        self.btn_download_update.hide()
+        ub_row.addWidget(self.btn_download_update)
+
+        root.addWidget(self.update_banner)
+
         self.update_usage_stats({})
         return page
 
@@ -1432,7 +1509,7 @@ class ControlPanel(QMainWindow):
             self.edit_prompt.blockSignals(False)
             self._persona_saved_text = prompt_text
             self._set_persona_dirty(False)
-            self.lbl_editor_preset_name.setText(active_name or "未命名预设")
+            self.lbl_editor_preset_name.setText(active_name or t("persona.current_fallback"))
             self._update_prompt_counter()
 
             # Page 1: 大脑（含多套渠道方案）
@@ -1696,10 +1773,10 @@ class ControlPanel(QMainWindow):
             self._on_save_tts()
         elif idx == 3:
             self._flush_pending_autosaves()
-            self.toast.success("外观配置已保存")
+            self.toast.success(t("toast.skins_saved"))
         else:
             self._flush_pending_autosaves()
-            self.toast.info("当前页无需手动保存")
+            self.toast.info(t("toast.no_manual_save"))
 
     # ---------------------- 侧边栏快捷控制 ----------------------
 
@@ -1716,7 +1793,7 @@ class ControlPanel(QMainWindow):
 
     def _on_summon_pet_clicked(self) -> None:
         self.summon_pet_requested.emit()
-        self.toast.info("已唤出并复位桌宠位置")
+        self.toast.info(t("toast.summon_pet"))
 
     def _update_status_dot_style(self) -> None:
         p = get_palette(self._theme)
@@ -1757,15 +1834,15 @@ class ControlPanel(QMainWindow):
     def _set_persona_dirty(self, dirty: bool) -> None:
         self._persona_dirty = bool(dirty)
         if self._persona_dirty:
-            self.lbl_persona_state.setText("● 未保存")
+            self.lbl_persona_state.setText(t("persona.state_dirty"))
             self.lbl_persona_state.setObjectName("DirtyBadge")
         else:
-            self.lbl_persona_state.setText("✓ 已保存")
+            self.lbl_persona_state.setText(t("persona.state_saved"))
             self.lbl_persona_state.setObjectName("SavedBadge")
         _repolish(self.lbl_persona_state)
 
     def _update_prompt_counter(self) -> None:
-        self.lbl_prompt_chars.setText(f"{len(self.edit_prompt.toPlainText()):,} 字")
+        self.lbl_prompt_chars.setText(t("persona.char_count", count=len(self.edit_prompt.toPlainText())))
 
     def _on_prompt_text_changed(self) -> None:
         self._update_prompt_counter()
@@ -1780,12 +1857,12 @@ class ControlPanel(QMainWindow):
         if not self._persona_dirty:
             return True
         box = QMessageBox(self)
-        box.setWindowTitle("未保存的人设修改")
+        box.setWindowTitle(t("persona.dlg_dirty_title"))
         box.setIcon(QMessageBox.Icon.Question)
-        box.setText(f"人设「{self._current_preset_name}」有未保存的修改，切换前要如何处理？")
-        btn_save = box.addButton("保存并切换", QMessageBox.ButtonRole.AcceptRole)
-        btn_discard = box.addButton("放弃修改", QMessageBox.ButtonRole.DestructiveRole)
-        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setText(t("persona.dlg_dirty_text", name=self._current_preset_name))
+        btn_save = box.addButton(t("persona.dlg_dirty_save"), QMessageBox.ButtonRole.AcceptRole)
+        btn_discard = box.addButton(t("persona.dlg_dirty_discard"), QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(t("persona.dlg_dirty_cancel"), QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(btn_save)
         box.exec()
         clicked = box.clickedButton()
@@ -1815,7 +1892,7 @@ class ControlPanel(QMainWindow):
             self.lbl_editor_preset_name.setText(target_name)
             self._update_prompt_counter()
             self.append_log("INFO", f"已切换人设预设：「{target_name}」")
-            self.toast.success(f"已切换人设「{target_name}」")
+            self.toast.success(t("persona.toast_switched", name=target_name))
             self.config_updated.emit()
 
     def _save_current_preset_core(self, show_toast: bool = True) -> bool:
@@ -1824,14 +1901,14 @@ class ControlPanel(QMainWindow):
             return False
         prompt = self.edit_prompt.toPlainText().strip()
         if not prompt:
-            self.toast.warning("System Prompt 不能为空")
+            self.toast.warning(t("persona.toast_empty_prompt"))
             return False
         self.config_mgr.save_preset(name, prompt, set_active=True, save=True)
         self._persona_saved_text = self.edit_prompt.toPlainText()
         self._set_persona_dirty(False)
         self.append_log("INFO", f"已保存人设「{name}」到 config.json")
         if show_toast:
-            self.toast.success(f"人设「{name}」已保存")
+            self.toast.success(t("persona.toast_saved", name=name))
         self.config_updated.emit()
         return True
 
@@ -1841,41 +1918,41 @@ class ControlPanel(QMainWindow):
     def _on_new_preset(self) -> None:
         if not self._confirm_leave_dirty_persona():
             return
-        new_name, ok = QInputDialog.getText(self, "新建人设预设", "请输入新人设名称：")
+        new_name, ok = QInputDialog.getText(self, t("persona.dlg_new_title"), t("persona.dlg_new_label"))
         if not ok:
             return
         new_name = new_name.strip()
         if not new_name:
-            self.toast.warning("预设名称不能为空")
+            self.toast.warning(t("persona.toast_empty_name"))
             return
         presets = self.config_mgr.get_presets()
         if new_name in presets:
-            self.toast.warning(f"预设「{new_name}」已存在，请换一个名称")
+            self.toast.warning(t("persona.toast_exists", name=new_name))
             return
         template = DEFAULT_PRESET_PROMPT
         self.config_mgr.save_preset(new_name, template, set_active=True, save=True)
         self.load_from_config()
         self.edit_prompt.setFocus()
         self.append_log("INFO", f"已新建并切换到人设预设：「{new_name}」")
-        self.toast.success(f"已新建人设「{new_name}」")
+        self.toast.success(t("persona.toast_created", name=new_name))
         self.config_updated.emit()
 
     def _on_save_as_preset(self) -> None:
-        new_name, ok = QInputDialog.getText(self, "另存为新人设", "请输入新人设预设名称：")
+        new_name, ok = QInputDialog.getText(self, t("persona.dlg_save_as_title"), t("persona.dlg_save_as_label"))
         if not ok:
             return
         new_name = new_name.strip()
         if not new_name:
-            self.toast.warning("预设名称不能为空")
+            self.toast.warning(t("persona.toast_empty_name"))
             return
         prompt = self.edit_prompt.toPlainText().strip()
         if not prompt:
-            self.toast.warning("System Prompt 不能为空")
+            self.toast.warning(t("persona.toast_empty_prompt"))
             return
         self.config_mgr.save_preset(new_name, prompt, set_active=True, save=True)
         self.load_from_config()
         self.append_log("INFO", f"已另存并切换到人设预设：「{new_name}」")
-        self.toast.success(f"已另存为人设「{new_name}」")
+        self.toast.success(t("persona.toast_cloned", name=new_name))
         self.config_updated.emit()
 
     def _on_rename_preset(self) -> None:
@@ -1883,7 +1960,7 @@ class ControlPanel(QMainWindow):
         if not old_name:
             return
         new_name, ok = QInputDialog.getText(
-            self, "重命名人设", f"将「{old_name}」重命名为：", text=old_name
+            self, t("persona.dlg_rename_title"), t("persona.dlg_rename_label", name=old_name), text=old_name
         )
         if not ok:
             return
@@ -1891,7 +1968,7 @@ class ControlPanel(QMainWindow):
         if not new_name or new_name == old_name:
             return
         if new_name in self.config_mgr.get_presets():
-            self.toast.warning(f"预设「{new_name}」已存在")
+            self.toast.warning(t("persona.toast_exists_short", name=new_name))
             return
         # 若编辑区有未保存改动，一并随新名称保留
         unsaved_text = self.edit_prompt.toPlainText() if self._persona_dirty else None
@@ -1905,18 +1982,18 @@ class ControlPanel(QMainWindow):
                 self.edit_prompt.blockSignals(False)
                 self._set_persona_dirty(True)
             self.append_log("INFO", f"已将人设「{old_name}」重命名为「{new_name}」")
-            self.toast.success(f"已重命名为「{new_name}」")
+            self.toast.success(t("persona.toast_renamed", name=new_name))
             self.config_updated.emit()
 
     def _on_delete_preset(self) -> None:
         name = self._current_preset_name.strip()
         if len(self.config_mgr.get_presets()) <= 1:
-            self.toast.warning("至少保留一套人设预设，无法删除最后一套")
+            self.toast.warning(t("persona.toast_keep_one"))
             return
         reply = QMessageBox.question(
             self,
-            "确认删除人设",
-            f"确定要永久删除人设预设「{name}」吗？此操作不可撤销。",
+            t("persona.dlg_del_title"),
+            t("persona.dlg_del_text", name=name),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
@@ -1924,7 +2001,7 @@ class ControlPanel(QMainWindow):
         if self.config_mgr.delete_preset(name, save=True):
             self.load_from_config()
             self.append_log("INFO", f"已删除人设预设：「{name}」")
-            self.toast.success(f"已删除人设「{name}」")
+            self.toast.success(t("persona.toast_deleted", name=name))
             self.config_updated.emit()
 
     def _update_format_prompt_summary(self) -> None:
@@ -1932,9 +2009,9 @@ class ControlPanel(QMainWindow):
         self.edit_format_prompt.setEnabled(enabled)
         self.btn_reset_format_prompt.setEnabled(enabled)
         if enabled:
-            self.card_format_prompt.set_summary("已开启 · 自动防重复")
+            self.card_format_prompt.set_summary(t("persona.format_summary_on"))
         else:
-            self.card_format_prompt.set_summary("已关闭 · 原文直发")
+            self.card_format_prompt.set_summary(t("persona.format_summary_off"))
 
     def _on_append_format_toggled(self, checked: bool) -> None:
         self._update_format_prompt_summary()
@@ -1942,7 +2019,7 @@ class ControlPanel(QMainWindow):
             return
         self._format_prompt_save_timer.stop()
         self._commit_format_prompt_autosave()
-        self.toast.info("已开启自动附加输出格式要求" if checked else "已关闭自动附加输出格式要求（按人设原文发送）")
+        self.toast.info(t("persona.toast_format_on") if checked else t("persona.toast_format_off"))
 
     def _on_format_prompt_text_changed(self) -> None:
         if self._loading_ui:
@@ -1955,7 +2032,7 @@ class ControlPanel(QMainWindow):
         self.edit_format_prompt.blockSignals(False)
         self._format_prompt_save_timer.stop()
         self._commit_format_prompt_autosave()
-        self.toast.success("已恢复默认输出格式模板")
+        self.toast.success(t("persona.toast_format_reset"))
 
     # ---------------------- 大脑模型交互 ----------------------
 
@@ -1963,10 +2040,10 @@ class ControlPanel(QMainWindow):
         self.edit_api_key.setEchoMode(
             QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
         )
-        self.btn_toggle_key.setText("🙈 隐藏" if checked else "👁 显示")
+        self.btn_toggle_key.setText(t("common.hide") if checked else t("common.show"))
 
     def _sync_thinking_controls(self, thinking_enabled: bool) -> None:
-        self.lbl_thinking_state.setText("已开启" if thinking_enabled else "已关闭")
+        self.lbl_thinking_state.setText(t("brain.thinking_on") if thinking_enabled else t("brain.thinking_off"))
         self.lbl_reasoning_effort.setEnabled(thinking_enabled)
         self.combo_reasoning_effort.setEnabled(thinking_enabled)
 
@@ -1988,17 +2065,19 @@ class ControlPanel(QMainWindow):
         diff = float(self.spin_diff_threshold.value())
         mem_limit = int(self.spin_memory_size.value())
         used = min(self._cached_memory_total, mem_limit) if mem_limit > 0 else 0
-        self.card_watch_adv.set_summary(f"每 {interval}s · 阈值 {diff:.1f}% · 记忆 {used}/{mem_limit} 轮")
+        self.card_watch_adv.set_summary(
+            t("brain.adv_summary", interval=interval, diff=diff, used=used, limit=mem_limit)
+        )
 
     def _on_memory_spin_changed(self, value: int) -> None:
         used = min(self._cached_memory_total, value) if value > 0 else 0
-        self.lbl_memory_count.setText(f"已缓存 {used} / {value} 轮")
+        self.lbl_memory_count.setText(t("brain.mem_cached", used=used, limit=value))
         self._update_watch_summary()
         self._schedule_brain_autosave()
 
     def _on_clear_memory_clicked(self) -> None:
         self.clear_memory_requested.emit()
-        self.toast.success("已清空当前对话记忆")
+        self.toast.success(t("brain.toast_clear_mem"))
 
     def _on_brain_channel_changed(self, name: str) -> None:
         if self._loading_ui or not name:
@@ -2013,7 +2092,7 @@ class ControlPanel(QMainWindow):
         finally:
             self._loading_ui = False
         self.append_log("INFO", f"已切换大脑 API 渠道：「{name}」（模型：{ch.get('model', '')}）")
-        self.toast.success(f"已切换渠道「{name}」")
+        self.toast.success(t("brain.toast_ch_switched", name=name))
         self.config_updated.emit()
 
     def _on_save_current_brain_channel(self) -> None:
@@ -2022,16 +2101,16 @@ class ControlPanel(QMainWindow):
         payload = self._collect_brain_channel_payload()
         self.config_mgr.save_brain_channel(name, payload, set_active=True, save=True)
         self.append_log("INFO", f"已更新并保存大脑 API 渠道：「{name}」")
-        self.toast.success(f"渠道「{name}」已保存")
+        self.toast.success(t("brain.toast_ch_saved", name=name))
         self.config_updated.emit()
 
     def _on_save_as_brain_channel(self) -> None:
-        new_name, ok = QInputDialog.getText(self, "另存为大脑 API 渠道", "请输入新渠道方案名称：")
+        new_name, ok = QInputDialog.getText(self, t("brain.dlg_save_as_title"), t("brain.dlg_save_as_label"))
         if not ok:
             return
         new_name = new_name.strip()
         if not new_name:
-            self.toast.warning("渠道名称不能为空")
+            self.toast.warning(t("brain.toast_ch_empty"))
             return
         self._brain_autosave_timer.stop()
         payload = self._collect_brain_channel_payload()
@@ -2044,7 +2123,7 @@ class ControlPanel(QMainWindow):
         finally:
             self._loading_ui = False
         self.append_log("INFO", f"已新建并切换到大脑 API 渠道：「{new_name}」")
-        self.toast.success(f"已另存为渠道「{new_name}」")
+        self.toast.success(t("brain.toast_ch_cloned", name=new_name))
         self.config_updated.emit()
 
     def _on_rename_brain_channel(self) -> None:
@@ -2052,18 +2131,18 @@ class ControlPanel(QMainWindow):
         if not old_name:
             return
         new_name, ok = QInputDialog.getText(
-            self, "重命名大脑 API 渠道", f"将渠道「{old_name}」重命名为：", text=old_name
+            self, t("brain.dlg_rename_title"), t("brain.dlg_rename_label", name=old_name), text=old_name
         )
         if not ok:
             return
         new_name = new_name.strip()
         if not new_name:
-            self.toast.warning("渠道名称不能为空")
+            self.toast.warning(t("brain.toast_ch_empty"))
             return
         if new_name == old_name:
             return
         if new_name in self.config_mgr.get_brain_channels():
-            self.toast.warning(f"渠道「{new_name}」已存在，请换一个名称")
+            self.toast.warning(t("brain.toast_ch_exists", name=new_name))
             return
         if self.config_mgr.rename_brain_channel(old_name, new_name, save=True):
             # 保留表单中正在编辑的字段，仅原位更新下拉框条目与当前选中名
@@ -2074,18 +2153,18 @@ class ControlPanel(QMainWindow):
                 self.combo_brain_channel.setCurrentIndex(idx)
             self.combo_brain_channel.blockSignals(False)
             self.append_log("INFO", f"已将大脑 API 渠道「{old_name}」重命名为「{new_name}」")
-            self.toast.success(f"渠道已重命名为「{new_name}」")
+            self.toast.success(t("brain.toast_ch_renamed", name=new_name))
             self.config_updated.emit()
 
     def _on_delete_brain_channel(self) -> None:
         name = self.combo_brain_channel.currentText().strip()
         if len(self.config_mgr.get_brain_channels()) <= 1:
-            self.toast.warning("至少保留一套大脑 API 渠道方案，无法删除最后一套")
+            self.toast.warning(t("brain.toast_ch_keep_one"))
             return
         reply = QMessageBox.question(
             self,
-            "确认删除渠道",
-            f"确定要删除大脑 API 渠道「{name}」吗？",
+            t("brain.dlg_del_title"),
+            t("brain.dlg_del_text", name=name),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
@@ -2094,18 +2173,18 @@ class ControlPanel(QMainWindow):
         if self.config_mgr.delete_brain_channel(name, save=True):
             self.load_from_config()
             self.append_log("INFO", f"已删除大脑 API 渠道：「{name}」")
-            self.toast.success(f"已删除渠道「{name}」")
+            self.toast.success(t("brain.toast_ch_deleted", name=name))
             self.config_updated.emit()
 
     def _on_fetch_brain_models_clicked(self) -> None:
         url = self.edit_base_url.text().strip()
         key = self.edit_api_key.text().strip()
         if not url:
-            self.toast.warning("请先填写大脑 VLM 的 Base URL")
+            self.toast.warning(t("brain.toast_need_url"))
             return
         self._flush_pending_autosaves()
         self.btn_fetch_brain_models.setEnabled(False)
-        self.btn_fetch_brain_models.setText("获取中…")
+        self.btn_fetch_brain_models.setText(t("common.fetching"))
         self.fetch_models_requested.emit("chat", url, key)
 
     def _on_save_brain(self) -> None:
@@ -2113,28 +2192,34 @@ class ControlPanel(QMainWindow):
         self._save_brain_fields_to_config()
         ch_name = self.combo_brain_channel.currentText().strip() or DEFAULT_CHANNEL_NAME
         self.append_log("INFO", f"已保存大脑配置（同步至渠道「{ch_name}」）与看屏参数到 config.json")
-        self.toast.success("大脑配置已保存")
+        self.toast.success(t("brain.toast_saved"))
         self.config_updated.emit()
 
     def _on_test_vision_clicked(self) -> None:
         self._brain_autosave_timer.stop()
         self._save_brain_fields_to_config()
         self.config_updated.emit()
-        self.vision_result_box.setPlainText("正在截屏并请求多模态模型，请稍候……")
+        self.vision_result_box.setPlainText(t("brain.test_running"))
         self.btn_test_vision.setEnabled(False)
-        self.toast.info("正在截取当前屏幕并测试识图…")
+        self.toast.info(t("brain.toast_testing"))
         self.test_vision_requested.emit()
 
     # ---------------------- 嘴巴语音交互 ----------------------
 
     @staticmethod
+    def _tts_engine_display_label(engine_id: str) -> str:
+        if engine_id == TTS_ENGINE_OPENAI:
+            return t("tts.engine_openai")
+        return t("tts.engine_windows")
+
+    @staticmethod
     def _format_win_rate_label(rate: int) -> str:
         val = int(rate)
         if val == 0:
-            return "0（标准）"
+            return t("tts.win_rate_zero")
         if val > 0:
-            return f"+{val}（加快）"
-        return f"{val}（放慢）"
+            return t("tts.win_rate_fast", val=val)
+        return t("tts.win_rate_slow", val=val)
 
     def _select_win_voice_in_combo(self, voice_name: str) -> None:
         target = (voice_name or "").strip()
@@ -2144,6 +2229,27 @@ class ControlPanel(QMainWindow):
             self.combo_win_voice.setCurrentIndex(idx)
         elif target:
             self.combo_win_voice.addItem(target, target)
+            self.combo_win_voice.setCurrentIndex(self.combo_win_voice.count() - 1)
+        else:
+            self.combo_win_voice.setCurrentIndex(0)
+        self.combo_win_voice.blockSignals(False)
+
+    def _retranslate_win_voice_combo(self) -> None:
+        current_voice = str(self.combo_win_voice.currentData() or "").strip()
+        self.combo_win_voice.blockSignals(True)
+        self.combo_win_voice.clear()
+        self.combo_win_voice.addItem(t("tts.win_auto_voice"), "")
+        for v_name, v_culture in self._win_voices_list:
+            label = f"{v_name} ({v_culture})" if v_culture else v_name
+            self.combo_win_voice.addItem(label, v_name)
+        idx = self.combo_win_voice.findData(current_voice)
+        if idx >= 0:
+            self.combo_win_voice.setCurrentIndex(idx)
+        elif current_voice:
+            if self._win_voices_list:
+                self.combo_win_voice.addItem(t("tts.win_voice_missing", voice=current_voice), current_voice)
+            else:
+                self.combo_win_voice.addItem(current_voice, current_voice)
             self.combo_win_voice.setCurrentIndex(self.combo_win_voice.count() - 1)
         else:
             self.combo_win_voice.setCurrentIndex(0)
@@ -2172,8 +2278,8 @@ class ControlPanel(QMainWindow):
             self._tts_autosave_timer.stop()
             self._save_tts_fields_to_config()
             self.config_updated.emit()
-            label = TTS_ENGINE_OPTIONS[index][1]
-            self.toast.success(f"已切换语音引擎：{label}")
+            label = self._tts_engine_display_label(self._tts_engine_ids[index])
+            self.toast.success(t("tts.toast_engine_switched", label=label))
 
     def _on_win_rate_slider_changed(self, value: int) -> None:
         self.lbl_win_rate.setText(self._format_win_rate_label(value))
@@ -2183,14 +2289,14 @@ class ControlPanel(QMainWindow):
 
     def _on_refresh_win_voices_clicked(self) -> None:
         self.btn_refresh_win_voices.setEnabled(False)
-        self.btn_refresh_win_voices.setText("刷新中…")
+        self.btn_refresh_win_voices.setText(t("common.refreshing"))
         self.refresh_win_voices_requested.emit()
 
     def _on_tts_enabled_toggled(self, checked: bool) -> None:
         if self._loading_ui:
             return
         self._schedule_tts_autosave()
-        self.toast.info("已开启语音合成" if checked else "已关闭语音合成（仅气泡模式）")
+        self.toast.info(t("tts.toast_enabled") if checked else t("tts.toast_disabled"))
 
     def _on_volume_slider_changed(self, value: int) -> None:
         self.lbl_volume_pct.setText(f"{value}%")
@@ -2203,7 +2309,7 @@ class ControlPanel(QMainWindow):
         self.edit_oai_tts_key.setEchoMode(
             QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
         )
-        self.btn_toggle_oai_key.setText("🙈 隐藏" if checked else "👁 显示")
+        self.btn_toggle_oai_key.setText(t("common.hide") if checked else t("common.show"))
 
     def _update_oai_tts_url_preview(self) -> None:
         self.lbl_oai_tts_url_preview.setText(
@@ -2214,22 +2320,22 @@ class ControlPanel(QMainWindow):
         url = self.edit_oai_tts_url.text().strip()
         key = self.edit_oai_tts_key.text().strip()
         if not url:
-            self.toast.warning("请先填写 OpenAI 兼容 TTS 的 Base URL")
+            self.toast.warning(t("tts.toast_need_url"))
             return
         self._flush_pending_autosaves()
         self.btn_fetch_oai_tts_models.setEnabled(False)
-        self.btn_fetch_oai_tts_models.setText("获取中…")
+        self.btn_fetch_oai_tts_models.setText(t("common.fetching"))
         self.fetch_models_requested.emit("tts", url, key)
 
     def _on_fetch_oai_tts_voices_clicked(self) -> None:
         url = self.edit_oai_tts_url.text().strip()
         key = self.edit_oai_tts_key.text().strip()
         if not url:
-            self.toast.warning("请先填写 OpenAI 兼容 TTS 的 Base URL")
+            self.toast.warning(t("tts.toast_need_url"))
             return
         self._flush_pending_autosaves()
         self.btn_fetch_oai_tts_voices.setEnabled(False)
-        self.btn_fetch_oai_tts_voices.setText("获取中…")
+        self.btn_fetch_oai_tts_voices.setText(t("common.fetching"))
         self.fetch_oai_voices_requested.emit(url, key)
 
     def _on_oai_instructions_changed(self) -> None:
@@ -2240,9 +2346,9 @@ class ControlPanel(QMainWindow):
         tmpl = self.edit_oai_tts_instructions.text().strip()
         if tmpl:
             shown = tmpl if len(tmpl) <= 22 else tmpl[:20] + "…"
-            self.card_oai_adv.set_summary(f"已启用 · {shown}")
+            self.card_oai_adv.set_summary(t("tts.oai_adv_summary_on", shown=shown))
         else:
-            self.card_oai_adv.set_summary("未启用（不传 instructions）")
+            self.card_oai_adv.set_summary(t("tts.oai_adv_summary_off"))
 
     def _on_oai_tts_channel_changed(self, name: str) -> None:
         if self._loading_ui or not name:
@@ -2257,7 +2363,7 @@ class ControlPanel(QMainWindow):
         finally:
             self._loading_ui = False
         self.append_log("INFO", f"已切换 OpenAI TTS 渠道：「{name}」（模型：{ch.get('model', '')}）")
-        self.toast.success(f"已切换 TTS 渠道「{name}」")
+        self.toast.success(t("tts.toast_ch_switched", name=name))
         self.config_updated.emit()
 
     def _on_save_current_oai_tts_channel(self) -> None:
@@ -2266,16 +2372,16 @@ class ControlPanel(QMainWindow):
         payload = self._collect_oai_tts_channel_payload()
         self.config_mgr.save_oai_tts_channel(name, payload, set_active=True, save=True)
         self.append_log("INFO", f"已更新并保存 OpenAI TTS 渠道：「{name}」")
-        self.toast.success(f"TTS 渠道「{name}」已保存")
+        self.toast.success(t("tts.toast_ch_saved", name=name))
         self.config_updated.emit()
 
     def _on_save_as_oai_tts_channel(self) -> None:
-        new_name, ok = QInputDialog.getText(self, "另存为 OpenAI TTS 渠道", "请输入新 TTS 渠道名称：")
+        new_name, ok = QInputDialog.getText(self, t("tts.dlg_save_as_title"), t("tts.dlg_save_as_label"))
         if not ok:
             return
         new_name = new_name.strip()
         if not new_name:
-            self.toast.warning("渠道名称不能为空")
+            self.toast.warning(t("brain.toast_ch_empty"))
             return
         self._tts_autosave_timer.stop()
         payload = self._collect_oai_tts_channel_payload()
@@ -2288,7 +2394,7 @@ class ControlPanel(QMainWindow):
         finally:
             self._loading_ui = False
         self.append_log("INFO", f"已新建并切换到 OpenAI TTS 渠道：「{new_name}」")
-        self.toast.success(f"已另存为 TTS 渠道「{new_name}」")
+        self.toast.success(t("tts.toast_ch_cloned", name=new_name))
         self.config_updated.emit()
 
     def _on_rename_oai_tts_channel(self) -> None:
@@ -2296,18 +2402,18 @@ class ControlPanel(QMainWindow):
         if not old_name:
             return
         new_name, ok = QInputDialog.getText(
-            self, "重命名 OpenAI TTS 渠道", f"将渠道「{old_name}」重命名为：", text=old_name
+            self, t("tts.dlg_rename_title"), t("tts.dlg_rename_label", name=old_name), text=old_name
         )
         if not ok:
             return
         new_name = new_name.strip()
         if not new_name:
-            self.toast.warning("渠道名称不能为空")
+            self.toast.warning(t("brain.toast_ch_empty"))
             return
         if new_name == old_name:
             return
         if new_name in self.config_mgr.get_oai_tts_channels():
-            self.toast.warning(f"TTS 渠道「{new_name}」已存在，请换一个名称")
+            self.toast.warning(t("tts.toast_ch_exists", name=new_name))
             return
         if self.config_mgr.rename_oai_tts_channel(old_name, new_name, save=True):
             self.combo_oai_tts_channel.blockSignals(True)
@@ -2317,18 +2423,18 @@ class ControlPanel(QMainWindow):
                 self.combo_oai_tts_channel.setCurrentIndex(idx)
             self.combo_oai_tts_channel.blockSignals(False)
             self.append_log("INFO", f"已将 OpenAI TTS 渠道「{old_name}」重命名为「{new_name}」")
-            self.toast.success(f"渠道已重命名为「{new_name}」")
+            self.toast.success(t("brain.toast_ch_renamed", name=new_name))
             self.config_updated.emit()
 
     def _on_delete_oai_tts_channel(self) -> None:
         name = self.combo_oai_tts_channel.currentText().strip()
         if len(self.config_mgr.get_oai_tts_channels()) <= 1:
-            self.toast.warning("至少保留一套 OpenAI TTS 渠道方案，无法删除最后一套")
+            self.toast.warning(t("tts.toast_ch_keep_one"))
             return
         reply = QMessageBox.question(
             self,
-            "确认删除渠道",
-            f"确定要删除 OpenAI TTS 渠道「{name}」吗？",
+            t("brain.dlg_del_title"),
+            t("tts.dlg_del_text", name=name),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
@@ -2337,7 +2443,7 @@ class ControlPanel(QMainWindow):
         if self.config_mgr.delete_oai_tts_channel(name, save=True):
             self.load_from_config()
             self.append_log("INFO", f"已删除 OpenAI TTS 渠道：「{name}」")
-            self.toast.success(f"已删除 TTS 渠道「{name}」")
+            self.toast.success(t("tts.toast_ch_deleted", name=name))
             self.config_updated.emit()
 
     def _on_save_tts(self) -> None:
@@ -2345,7 +2451,7 @@ class ControlPanel(QMainWindow):
         self._volume_save_timer.stop()
         self._save_tts_fields_to_config()
         self.append_log("INFO", "已保存嘴巴配置到 config.json")
-        self.toast.success("语音配置已保存")
+        self.toast.success(t("tts.toast_saved"))
         self.config_updated.emit()
 
     def _on_test_tts_clicked(self) -> None:
@@ -2354,12 +2460,12 @@ class ControlPanel(QMainWindow):
         self._save_tts_fields_to_config()
         self.config_updated.emit()
         text = self.edit_test_tts_text.text().strip()
-        emo = self.edit_test_tts_emo.text().strip() or "俏皮调侃"
+        emo = self.edit_test_tts_emo.text().strip() or t("tts.test_emo_default")
         if not text:
-            self.toast.warning("请输入测试发声台词")
+            self.toast.warning(t("tts.toast_need_test_text"))
             return
         self.btn_test_tts.setEnabled(False)
-        self.toast.info("正在合成试听语音…")
+        self.toast.info(t("tts.toast_testing"))
         self.test_tts_requested.emit(text, emo)
 
     def _populate_model_combo(self, combo: QComboBox, models: List[str], preserve_text: str) -> None:
@@ -2424,11 +2530,11 @@ class ControlPanel(QMainWindow):
             multi_pm = render_builtin_mascot_pixmap(128)
         multi_card = SkinCard(
             skin_key="",
-            display_name="内置小人 / 多状态目录",
+            display_name=t("skins.multi_name"),
             pixmap=multi_pm,
             active=(active_skin == ""),
             deletable=False,
-            tooltip="默认展示内置 Q 版小人；若在 assets/ 放入 idle/talk/happy/think 等素材则按状态自动切换",
+            tooltip=t("skins.multi_tip"),
             theme=self._theme,
             parent=self.skin_flow_container,
         )
@@ -2440,7 +2546,7 @@ class ControlPanel(QMainWindow):
         matched_selected = active_skin == ""
         for builtin_path in list_builtin_skin_files():
             tag = " [GIF]" if builtin_path.suffix.lower() == ".gif" else ""
-            label = f"默认 · {builtin_path.stem}{tag}"
+            label = t("skins.builtin_prefix", name=f"{builtin_path.stem}{tag}")
             skin_key = f"{BUILTIN_SKIN_PREFIX}{builtin_path.name}"
             is_active = skin_key == active_skin
             if is_active:
@@ -2451,7 +2557,7 @@ class ControlPanel(QMainWindow):
                 pixmap=self._load_skin_pixmap(builtin_path),
                 active=is_active,
                 deletable=False,
-                tooltip=f"内置默认立绘：{builtin_path.name}",
+                tooltip=t("skins.builtin_tip", name=builtin_path.name),
                 theme=self._theme,
                 parent=self.skin_flow_container,
             )
@@ -2472,7 +2578,7 @@ class ControlPanel(QMainWindow):
                 pixmap=self._load_skin_pixmap(skin_path),
                 active=is_active,
                 deletable=True,
-                tooltip=f"{skin_path.name}\n路径：{skin_path}",
+                tooltip=t("skins.custom_tip", name=skin_path.name, path=skin_path),
                 theme=self._theme,
                 parent=self.skin_flow_container,
             )
@@ -2488,7 +2594,7 @@ class ControlPanel(QMainWindow):
 
     def _on_manual_refresh_skins(self) -> None:
         self.refresh_skin_gallery()
-        self.toast.success(f"立绘库已刷新（共 {len(self._skin_cards)} 项）")
+        self.toast.success(t("skins.toast_refreshed", count=len(self._skin_cards)))
 
     def _on_skin_card_selected(self, skin_key: str) -> None:
         for card in self._skin_cards:
@@ -2496,19 +2602,19 @@ class ControlPanel(QMainWindow):
         self.config_mgr.update_section("pet", {"active_skin": skin_key}, save=True)
         self.skin_changed.emit(skin_key)
         if not skin_key:
-            display = "内置小人 / 多状态目录"
+            display = t("skins.multi_name")
         elif skin_key.startswith(BUILTIN_SKIN_PREFIX):
-            display = f"默认 · {Path(skin_key[len(BUILTIN_SKIN_PREFIX):]).stem}"
+            display = t("skins.builtin_prefix", name=Path(skin_key[len(BUILTIN_SKIN_PREFIX):]).stem)
         else:
             display = Path(skin_key).stem
-        self.toast.success(f"已切换立绘「{display}」")
+        self.toast.success(t("skins.toast_switched", name=display))
 
     def _on_import_skins(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
             self,
-            "导入桌宠立绘（支持多选）",
+            t("skins.dlg_import_title"),
             "",
-            "图片与动图 (*.png *.gif *.webp);;所有文件 (*.*)",
+            t("skins.dlg_import_filter"),
         )
         if not files:
             return
@@ -2528,7 +2634,7 @@ class ControlPanel(QMainWindow):
             imported.append(target.name)
 
         if not imported:
-            self.toast.warning("未导入有效立绘（仅支持 .png / .gif / .webp）")
+            self.toast.warning(t("skins.toast_import_invalid"))
             return
 
         first_skin = imported[0]
@@ -2536,16 +2642,16 @@ class ControlPanel(QMainWindow):
         self.refresh_skin_gallery()
         self.skin_changed.emit(first_skin)
         self.append_log("INFO", f"已导入 {len(imported)} 个立绘：{', '.join(imported)}，并切换至「{first_skin}」")
-        self.toast.success(f"已导入 {len(imported)} 个立绘并切换至「{Path(first_skin).stem}」")
+        self.toast.success(t("skins.toast_imported", count=len(imported), name=Path(first_skin).stem))
 
     def _on_delete_skin_card(self, skin_name: str) -> None:
         if not skin_name or skin_name.startswith(BUILTIN_SKIN_PREFIX):
-            self.toast.info("内置默认立绘无法删除")
+            self.toast.info(t("skins.toast_builtin_readonly"))
             return
         reply = QMessageBox.question(
             self,
-            "确认删除立绘",
-            f"确定要从立绘库永久删除「{skin_name}」吗？",
+            t("skins.dlg_del_title"),
+            t("skins.dlg_del_text", name=skin_name),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
@@ -2556,7 +2662,7 @@ class ControlPanel(QMainWindow):
             if target.exists():
                 target.unlink()
         except Exception as exc:
-            self.toast.error(f"删除文件失败：{exc}")
+            self.toast.error(t("skins.toast_del_fail", err=exc))
             return
 
         active_skin = str(self.config_mgr.get_section("pet").get("active_skin", ""))
@@ -2568,7 +2674,7 @@ class ControlPanel(QMainWindow):
 
         self.refresh_skin_gallery()
         self.append_log("INFO", f"已删除立绘：「{skin_name}」")
-        self.toast.success(f"已删除立绘「{Path(skin_name).stem}」")
+        self.toast.success(t("skins.toast_deleted", name=Path(skin_name).stem))
 
     def _on_pet_scale_slider_changed(self, value: int) -> None:
         self.lbl_pet_scale.setText(f"{value}%")
@@ -2582,7 +2688,7 @@ class ControlPanel(QMainWindow):
         self.slider_pet_scale.setValue(100)
         self.config_mgr.update_section("pet", {"scale_percent": 100}, save=True)
         self.pet_scale_changed.emit(100)
-        self.toast.info("桌宠缩放已重置为 100%")
+        self.toast.info(t("skins.toast_scale_reset"))
 
     # ---------------------- 监控日志交互 ----------------------
 
@@ -2622,23 +2728,333 @@ class ControlPanel(QMainWindow):
 
     def _on_copy_logs(self) -> None:
         QApplication.clipboard().setText(self.log_view.toPlainText())
-        self.toast.success("当前日志已复制到剪贴板")
+        self.toast.success(t("logs.toast_copied"))
 
     def _on_clear_logs(self) -> None:
         self._log_entries.clear()
         self.log_view.clear()
-        self.toast.info("日志已清空")
+        self.toast.info(t("logs.toast_cleared"))
 
     def _on_reset_usage_clicked(self) -> None:
         reply = QMessageBox.question(
             self,
-            "确认重置统计",
-            "确定要清零「本次会话」和「今日累计」的 Token 消耗统计吗？",
+            t("logs.dlg_reset_title"),
+            t("logs.dlg_reset_text"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply == QMessageBox.StandardButton.Yes:
             self.reset_usage_requested.emit()
-            self.toast.success("Token 消耗统计已清零")
+            self.toast.success(t("logs.toast_usage_reset"))
+
+    # ---------------------- 版本更新推送通知栏 ----------------------
+
+    def _on_check_updates_clicked(self) -> None:
+        self.check_updates_requested.emit()
+
+    def _on_download_update_clicked(self) -> None:
+        if self._last_update_result is not None:
+            target_url = self._last_update_result.get_download_url(get_language())
+        else:
+            target_url = (
+                "https://github.com/mohu-max/AIpet/releases/latest"
+                if get_language() == LANG_EN
+                else "https://22339999.xyz/aipet/"
+            )
+        opened = QDesktopServices.openUrl(QUrl(target_url))
+        if not opened:
+            try:
+                webbrowser.open(target_url)
+            except Exception:
+                pass
+        self.toast.info(t("update.toast_opening_url"))
+
+    def _render_update_banner(self) -> None:
+        self.lbl_update_badge.setText(t("update.current_badge", version=APP_VERSION))
+        is_checking = self._update_state == "checking"
+        self.btn_check_updates.setEnabled(not is_checking)
+        self.btn_check_updates.setText(t("update.btn_checking") if is_checking else t("update.btn_check"))
+        self.btn_download_update.setText(t("update.btn_download"))
+        self.btn_download_update.setToolTip(
+            t("update.btn_download_tip_en") if get_language() == LANG_EN else t("update.btn_download_tip_zh")
+        )
+
+        has_update = (
+            self._update_state == "available"
+            and self._last_update_result is not None
+            and self._last_update_result.has_update
+        )
+        self.update_banner.setProperty("hasUpdate", "true" if has_update else "false")
+        _repolish(self.update_banner)
+
+        if is_checking:
+            self.lbl_update_title.setText(t("update.checking_text"))
+            self.lbl_update_notes.hide()
+            self.btn_download_update.hide()
+        elif has_update and self._last_update_result is not None:
+            res = self._last_update_result
+            self.lbl_update_title.setText(
+                t("update.available_title", latest=res.latest_version, current=res.current_version)
+            )
+            notes_raw = (res.notes or "").strip()
+            if notes_raw:
+                single_line = " ".join(notes_raw.splitlines()).strip()
+                shown = single_line if len(single_line) <= 96 else single_line[:94] + "…"
+                self.lbl_update_notes.setText(t("update.available_notes", notes=shown))
+                self.lbl_update_notes.setToolTip(notes_raw)
+                self.lbl_update_notes.show()
+            else:
+                self.lbl_update_notes.hide()
+            self.btn_download_update.show()
+        elif self._update_state == "latest":
+            self.lbl_update_title.setText(t("update.latest_text", version=APP_VERSION))
+            self.lbl_update_notes.hide()
+            self.btn_download_update.hide()
+        else:
+            self.lbl_update_title.setText(t("update.idle_text"))
+            self.lbl_update_notes.hide()
+            self.btn_download_update.hide()
+
+    def set_update_checking(self, manual: bool = False) -> None:
+        if manual:
+            self._update_state = "checking"
+            self._render_update_banner()
+
+    def show_update_result(self, result: UpdateCheckResult, manual: bool = False) -> None:
+        if not result.ok:
+            # 恢复此前有效状态（静默检测失败不打扰；手动点击失败弹 Toast）
+            if self._last_update_result is not None and self._last_update_result.ok:
+                self._update_state = "available" if self._last_update_result.has_update else "latest"
+            else:
+                self._update_state = "idle"
+            self._render_update_banner()
+            if manual:
+                short_err = (result.error or "").strip().splitlines()[0][:64]
+                self.toast.error(t("update.toast_failed", err=short_err))
+            return
+
+        self._last_update_result = result
+        if result.has_update:
+            self._update_state = "available"
+            self._render_update_banner()
+            if manual:
+                self.toast.success(t("update.toast_available", latest=result.latest_version), duration_ms=3200)
+        else:
+            self._update_state = "latest"
+            self._render_update_banner()
+            if manual:
+                self.toast.info(t("update.toast_latest", version=APP_VERSION))
+
+    # ---------------------- 全局国际化实时刷新 ----------------------
+
+    def retranslate_ui(self) -> None:
+        """切换语言后即时刷新全控制台所有 UI 文案（绝不改写已保存人设正文、预设名、渠道名或旧日志）。"""
+        self.setWindowTitle(t("window.title", app_name=APP_NAME))
+
+        # 侧边栏
+        self.lbl_brand_sub.setText(t("sidebar.brand_sub"))
+        for idx, (nav_key, title_key, sub_key) in enumerate(_NAV_KEYS):
+            if idx < len(self._nav_buttons):
+                self._nav_buttons[idx].setText(t(nav_key))
+            if idx < len(self._page_headers):
+                lbl_t, lbl_s = self._page_headers[idx]
+                lbl_t.setText(t(title_key))
+                lbl_s.setText(t(sub_key))
+
+        self.lbl_auto_watch.setText(t("sidebar.auto_watch"))
+        self.switch_auto_watch.setToolTip(t("sidebar.auto_watch_tip"))
+        self.btn_quick_roast.setText(t("sidebar.quick_roast"))
+        self.btn_quick_roast.setToolTip(t("sidebar.quick_roast_tip"))
+        self.set_pet_hidden_state(self._pet_hidden)
+        self.btn_summon_pet.setText(t("sidebar.summon_pet"))
+        self.btn_summon_pet.setToolTip(t("sidebar.summon_pet_tip"))
+        self._update_theme_toggle_text()
+        self.btn_lang_toggle.setText(t("sidebar.lang_btn"))
+        self.btn_lang_toggle.setToolTip(t("sidebar.lang_tip"))
+
+        # Page 0: 人设预设
+        self.card_persona_list.set_title(t("persona.saved_list"))
+        self.btn_new_preset.setText(t("persona.new_btn"))
+        self.btn_new_preset.setToolTip(t("persona.new_btn_tip"))
+        self.btn_rename_preset.setText(t("common.rename"))
+        self.btn_del_preset.setText(t("common.delete"))
+        if not self._current_preset_name:
+            self.lbl_editor_preset_name.setText(t("persona.current_fallback"))
+        self._set_persona_dirty(self._persona_dirty)
+        self._update_prompt_counter()
+        self.btn_clone_preset.setText(t("common.save_as"))
+        self.btn_clone_preset.setToolTip(t("persona.clone_tip"))
+        self.btn_save_preset.setText(t("persona.save_btn"))
+        self.btn_save_preset.setToolTip(t("persona.save_btn_tip"))
+        self.lbl_persona_hint.setText(t("persona.hint"))
+        self.edit_prompt.setPlaceholderText(t("persona.placeholder"))
+        self.card_format_prompt.set_title(t("persona.format_card_title"))
+        self.switch_append_format.setToolTip(t("persona.format_switch_tip"))
+        self.lbl_format_hint.setText(t("persona.format_hint"))
+        self.btn_reset_format_prompt.setText(t("persona.format_reset_btn"))
+        self.edit_format_prompt.setPlaceholderText(t("persona.format_placeholder"))
+        self._update_format_prompt_summary()
+
+        # Page 1: 大脑模型
+        self.card_brain_ch.set_title(t("brain.ch_card_title"))
+        self.card_brain_ch.set_subtitle(t("brain.ch_card_sub"))
+        self.lbl_brain_channel.setText(t("brain.field_channel"))
+        self.btn_save_bch.setText(t("common.save_current"))
+        self.btn_save_bch.setToolTip(t("brain.btn_save_ch_tip"))
+        self.btn_new_bch.setText(t("common.save_as"))
+        self.btn_rename_bch.setText(t("common.rename"))
+        self.btn_rename_bch.setToolTip(t("brain.btn_rename_ch_tip"))
+        self.btn_del_bch.setText(t("common.delete"))
+
+        self.card_brain_api.set_title(t("brain.api_card_title"))
+        self.card_brain_api.set_subtitle(t("brain.api_card_sub"))
+        self.lbl_brain_base_url.setText(t("brain.field_base_url"))
+        self.edit_base_url.setPlaceholderText(t("brain.url_placeholder"))
+        self._update_brain_url_preview()
+        self.lbl_brain_api_key.setText(t("brain.field_api_key"))
+        self.btn_toggle_key.setText(t("common.hide") if self.btn_toggle_key.isChecked() else t("common.show"))
+        self.lbl_brain_model.setText(t("brain.field_model"))
+        if self.combo_brain_model.lineEdit() is not None:
+            self.combo_brain_model.lineEdit().setPlaceholderText(t("brain.model_placeholder"))
+        if self.btn_fetch_brain_models.isEnabled():
+            self.btn_fetch_brain_models.setText(t("common.fetch_models"))
+        else:
+            self.btn_fetch_brain_models.setText(t("common.fetching"))
+        self.btn_fetch_brain_models.setToolTip(t("brain.fetch_models_tip"))
+        self.lbl_brain_temp.setText(t("brain.field_temp"))
+        self.lbl_brain_think.setText(t("brain.field_thinking"))
+        self.switch_thinking_mode.setToolTip(t("brain.thinking_tip"))
+        self._sync_thinking_controls(bool(self.switch_thinking_mode.isChecked()))
+        self.lbl_reasoning_effort.setText(t("brain.field_effort"))
+        self.combo_reasoning_effort.blockSignals(True)
+        for i in range(self.combo_reasoning_effort.count()):
+            val = str(self.combo_reasoning_effort.itemData(i) or "low")
+            self.combo_reasoning_effort.setItemText(i, t(f"brain.effort_{val}"))
+        self.combo_reasoning_effort.blockSignals(False)
+        self.btn_save_brain.setText(t("brain.btn_save"))
+        self.btn_save_brain.setToolTip(t("brain.btn_save_tip"))
+        self.btn_test_vision.setText(t("brain.btn_test"))
+        self.btn_test_vision.setToolTip(t("brain.btn_test_tip"))
+        self.vision_result_box.setPlaceholderText(t("brain.test_placeholder"))
+
+        self.card_watch_adv.set_title(t("brain.adv_card_title"))
+        self.lbl_watch_interval.setText(t("brain.field_interval"))
+        self.spin_interval.setSuffix(t("common.unit_sec"))
+        self.lbl_watch_compress.setText(t("brain.field_compress"))
+        self.lbl_watch_jq.setText(t("brain.field_jpeg"))
+        self.lbl_watch_diff.setText(t("brain.field_diff"))
+        self.lbl_diff_hint.setText(t("brain.diff_hint"))
+        self.lbl_watch_memory.setText(t("brain.field_memory"))
+        self.spin_memory_size.setSuffix(t("common.unit_rounds"))
+        self.spin_memory_size.setToolTip(t("brain.memory_tip"))
+        self.btn_clear_memory.setText(t("brain.btn_clear_mem"))
+        self.lbl_watch_timeout.setText(t("brain.field_timeout"))
+        self.spin_brain_timeout.setSuffix(t("common.unit_sec"))
+        self.lbl_watch_exclude.setText(t("brain.field_exclude"))
+        self.lbl_cap_hint.setText(t("brain.exclude_hint"))
+        self.update_memory_count(self._cached_memory_total, int(self.spin_memory_size.value()))
+
+        # Page 2: 嘴巴语音
+        self.card_tts_common.set_title(t("tts.common_title"))
+        self.card_tts_common.set_subtitle(t("tts.common_sub"))
+        self.lbl_tts_en.setText(t("tts.enable_label"))
+        self.switch_tts_enabled.setToolTip(t("tts.enable_tip"))
+        self.lbl_tts_engine.setText(t("tts.field_engine"))
+        self.combo_tts_engine.blockSignals(True)
+        for i, eng_id in enumerate(self._tts_engine_ids):
+            if i < self.combo_tts_engine.count():
+                self.combo_tts_engine.setItemText(i, self._tts_engine_display_label(eng_id))
+        self.combo_tts_engine.blockSignals(False)
+        self.lbl_tts_volume.setText(t("tts.field_volume"))
+        self.lbl_tts_quick_test.setText(t("tts.field_quick_test"))
+        self.edit_test_tts_text.setPlaceholderText(t("tts.test_text_placeholder"))
+        self.edit_test_tts_emo.setPlaceholderText(t("tts.test_emo_placeholder"))
+        self.btn_test_tts.setText(t("tts.btn_test"))
+        self.btn_save_tts.setText(t("tts.btn_save"))
+        self.btn_save_tts.setToolTip(t("tts.btn_save_tip"))
+
+        self.card_tts_win.set_title(t("tts.win_card_title"))
+        self.card_tts_win.set_subtitle(t("tts.win_card_sub"))
+        self.lbl_win_voice.setText(t("tts.win_field_voice"))
+        self._retranslate_win_voice_combo()
+        if self.btn_refresh_win_voices.isEnabled():
+            self.btn_refresh_win_voices.setText(t("tts.win_btn_refresh"))
+        else:
+            self.btn_refresh_win_voices.setText(t("common.refreshing"))
+        self.btn_refresh_win_voices.setToolTip(t("tts.win_btn_refresh_tip"))
+        self.lbl_win_rate_field.setText(t("tts.win_field_rate"))
+        self.lbl_win_rate.setText(self._format_win_rate_label(int(self.slider_win_rate.value())))
+        self.btn_reset_win_rate.setText(t("tts.win_btn_reset_rate"))
+        self.lbl_win_tip.setText(t("tts.win_tip"))
+
+        self.card_oai_ch.set_title(t("tts.oai_ch_title"))
+        self.card_oai_ch.set_subtitle(t("tts.oai_ch_sub"))
+        self.lbl_oai_channel.setText(t("brain.field_channel"))
+        self.btn_save_tch.setText(t("common.save_current"))
+        self.btn_new_tch.setText(t("common.save_as"))
+        self.btn_rename_tch.setText(t("common.rename"))
+        self.btn_rename_tch.setToolTip(t("tts.oai_btn_rename_tip"))
+        self.btn_del_tch.setText(t("common.delete"))
+
+        self.card_oai_api.set_title(t("tts.oai_api_title"))
+        self.lbl_oai_url.setText(t("brain.field_base_url"))
+        self.edit_oai_tts_url.setPlaceholderText(t("tts.oai_url_placeholder"))
+        self._update_oai_tts_url_preview()
+        self.lbl_oai_key.setText(t("brain.field_api_key"))
+        self.edit_oai_tts_key.setPlaceholderText(t("tts.oai_key_placeholder"))
+        self.btn_toggle_oai_key.setText(t("common.hide") if self.btn_toggle_oai_key.isChecked() else t("common.show"))
+        self.lbl_oai_model.setText(t("tts.oai_field_model"))
+        if self.combo_oai_tts_model.lineEdit() is not None:
+            self.combo_oai_tts_model.lineEdit().setPlaceholderText(t("tts.oai_model_placeholder"))
+        if self.btn_fetch_oai_tts_models.isEnabled():
+            self.btn_fetch_oai_tts_models.setText(t("common.fetch_models"))
+        else:
+            self.btn_fetch_oai_tts_models.setText(t("common.fetching"))
+        self.btn_fetch_oai_tts_models.setToolTip(t("tts.oai_fetch_models_tip"))
+        self.lbl_oai_voice.setText(t("tts.oai_field_voice"))
+        if self.combo_oai_tts_voice.lineEdit() is not None:
+            self.combo_oai_tts_voice.lineEdit().setPlaceholderText(t("tts.oai_voice_placeholder"))
+        if self.btn_fetch_oai_tts_voices.isEnabled():
+            self.btn_fetch_oai_tts_voices.setText(t("tts.oai_btn_fetch_voices"))
+        else:
+            self.btn_fetch_oai_tts_voices.setText(t("common.fetching"))
+        self.btn_fetch_oai_tts_voices.setToolTip(t("tts.oai_fetch_voices_tip"))
+        self.lbl_oai_speed_fmt.setText(t("tts.oai_field_speed_fmt"))
+        self.lbl_oai_fmt.setText(t("tts.oai_field_format"))
+        self.lbl_oai_timeout.setText(t("brain.field_timeout"))
+        self.spin_oai_tts_timeout.setSuffix(t("common.unit_sec"))
+
+        self.card_oai_adv.set_title(t("tts.oai_adv_title"))
+        self.lbl_oai_instructions.setText(t("tts.oai_field_instructions"))
+        self.edit_oai_tts_instructions.setPlaceholderText(t("tts.oai_instructions_placeholder"))
+        self.lbl_oai_inst_hint.setText(t("tts.oai_instructions_hint"))
+        self._update_oai_adv_summary()
+
+        # Page 3: 外观立绘
+        self.card_skin_tools.set_title(t("skins.tools_title"))
+        self.card_skin_tools.set_subtitle(t("skins.tools_sub"))
+        self.btn_import_skins.setText(t("skins.btn_import"))
+        self.btn_import_skins.setToolTip(t("skins.btn_import_tip"))
+        self.btn_refresh_skins.setText(t("skins.btn_refresh"))
+        self.lbl_pet_scale_field.setText(t("skins.field_scale"))
+        self.btn_reset_scale.setText(t("skins.btn_reset_scale"))
+        self.card_skin_wall.set_title(t("skins.wall_title"))
+        self.card_skin_wall.set_subtitle(t("skins.wall_sub", path=SKINS_DIR))
+        self.refresh_skin_gallery()
+
+        # Page 4: 监控日志与更新栏
+        self.kpi_session.set_title(t("logs.kpi_session"))
+        self.kpi_session.retranslate_ui()
+        self.kpi_today.set_title(t("logs.kpi_today_date", date=self._last_usage_date))
+        self.kpi_today.retranslate_ui()
+        self.btn_reset_usage.setText(t("logs.btn_reset_usage"))
+        self.btn_reset_usage.setToolTip(t("logs.btn_reset_usage_tip"))
+        self.card_logs.set_title(t("logs.card_title"))
+        self.btn_filter_all.setText(t("logs.filter_all"))
+        self.btn_filter_warn.setText(t("logs.filter_warn"))
+        self.lbl_autoscroll.setText(t("logs.autoscroll"))
+        self.btn_copy_logs.setText(t("logs.btn_copy"))
+        self.btn_clear_logs.setText(t("logs.btn_clear"))
+        self._render_update_banner()
 
     # ---------------------- 外部更新槽（100% 兼容 main.py） ----------------------
 
@@ -2650,11 +3066,11 @@ class ControlPanel(QMainWindow):
     def set_pet_hidden_state(self, hidden: bool) -> None:
         self._pet_hidden = bool(hidden)
         if self._pet_hidden:
-            self.btn_toggle_pet_visible.setText("👻 显示桌宠")
-            self.btn_toggle_pet_visible.setToolTip("召回桌面小人并恢复隐藏前的自动看屏状态")
+            self.btn_toggle_pet_visible.setText(t("sidebar.show_pet"))
+            self.btn_toggle_pet_visible.setToolTip(t("sidebar.show_pet_tip"))
         else:
-            self.btn_toggle_pet_visible.setText("🙈 隐藏桌宠")
-            self.btn_toggle_pet_visible.setToolTip("隐藏桌面小人与气泡，并自动暂停后台看屏循环")
+            self.btn_toggle_pet_visible.setText(t("sidebar.hide_pet"))
+            self.btn_toggle_pet_visible.setToolTip(t("sidebar.hide_pet_tip"))
         self._update_status_dot_style()
 
     def set_runtime_status(self, status_text: str, paused: bool = False, busy: bool = False) -> None:
@@ -2672,25 +3088,26 @@ class ControlPanel(QMainWindow):
 
     def update_usage_stats(self, stats: Dict[str, Any]) -> None:
         date_str = str(stats.get("date") or datetime.now().strftime("%Y-%m-%d"))
+        self._last_usage_date = date_str
         session_b = stats.get("session") if isinstance(stats.get("session"), dict) else {}
         today_b = stats.get("today") if isinstance(stats.get("today"), dict) else {}
-        self.kpi_session.set_title("本次会话消耗")
+        self.kpi_session.set_title(t("logs.kpi_session"))
         self.kpi_session.update_bucket(session_b)
-        self.kpi_today.set_title(f"今日累计消耗 · {date_str}")
+        self.kpi_today.set_title(t("logs.kpi_today_date", date=date_str))
         self.kpi_today.update_bucket(today_b)
 
     def show_fetched_models(self, kind: str, models: List[str], models_url: str, error_msg: str) -> None:
         is_tts = (kind or "").strip().lower() == "tts"
         btn = self.btn_fetch_oai_tts_models if is_tts else self.btn_fetch_brain_models
         combo = self.combo_oai_tts_model if is_tts else self.combo_brain_model
-        label_name = "OpenAI TTS" if is_tts else "大脑 VLM"
+        label_name = "OpenAI TTS" if is_tts else t("brain.model_kind_label")
 
         btn.setEnabled(True)
-        btn.setText("🔄 获取模型")
+        btn.setText(t("common.fetch_models"))
 
         if error_msg:
             self.append_log("ERROR", f"[获取模型/{label_name}] {error_msg}")
-            self.toast.error(f"获取 {label_name} 模型失败：{error_msg[:60]}")
+            self.toast.error(t("brain.toast_fetch_models_fail", kind=label_name, err=error_msg[:60]))
             return
 
         if models_url:
@@ -2701,7 +3118,7 @@ class ControlPanel(QMainWindow):
             "INFO",
             f"[获取模型/{label_name}] 成功拉取 {len(models)} 个模型（来源：{models_url}）",
         )
-        self.toast.success(f"成功获取 {len(models)} 个 {label_name} 模型")
+        self.toast.success(t("brain.toast_fetch_models_ok", count=len(models), kind=label_name))
         if self.isVisible():
             combo.setFocus()
             combo.showPopup()
@@ -2716,11 +3133,11 @@ class ControlPanel(QMainWindow):
         ok: bool,
     ) -> None:
         self.btn_fetch_oai_tts_voices.setEnabled(True)
-        self.btn_fetch_oai_tts_voices.setText("🔄 获取音色")
+        self.btn_fetch_oai_tts_voices.setText(t("tts.oai_btn_fetch_voices"))
 
         if not ok:
             self.append_log("ERROR", f"[获取音色/OpenAI TTS] {message}")
-            self.toast.error(f"获取音色失败：{message[:64]}")
+            self.toast.error(t("tts.toast_fetch_voices_fail", err=message[:64]))
             return
 
         if cache_key and voices:
@@ -2730,15 +3147,15 @@ class ControlPanel(QMainWindow):
         self._populate_model_combo(self.combo_oai_tts_voice, voices, current_text)
 
         if used_fallback:
-            note = message or "该接口未提供音色列表，已填入 OpenAI 通用音色，也可直接手动输入"
-            self.append_log("INFO", f"[获取音色/OpenAI TTS] {note}（共 {len(voices)} 个通用音色）")
+            note = t("tts.toast_fetch_voices_fallback")
+            self.append_log("INFO", f"[获取音色/OpenAI TTS] {message or note}（共 {len(voices)} 个通用音色）")
             self.toast.info(note, duration_ms=3200)
         else:
             self.append_log(
                 "INFO",
                 f"[获取音色/OpenAI TTS] 成功获取 {len(voices)} 个音色（来源：{source_url}）",
             )
-            self.toast.success(f"成功获取 {len(voices)} 个音色")
+            self.toast.success(t("tts.toast_fetch_voices_ok", count=len(voices)))
 
         if self.isVisible():
             self.combo_oai_tts_voice.setFocus()
@@ -2746,18 +3163,15 @@ class ControlPanel(QMainWindow):
 
     def show_windows_voices(self, voices: List[Any], error_msg: str, silent: bool = False) -> None:
         self.btn_refresh_win_voices.setEnabled(True)
-        self.btn_refresh_win_voices.setText("🔄 刷新系统音色")
+        self.btn_refresh_win_voices.setText(t("tts.win_btn_refresh"))
 
         if error_msg:
             if not silent:
                 self.append_log("ERROR", f"[系统音色] {error_msg}")
-                self.toast.error(f"刷新系统音色失败：{error_msg[:60]}")
+                self.toast.error(t("tts.toast_win_voices_fail", err=error_msg[:60]))
             return
 
-        current_voice = str(self.combo_win_voice.currentData() or "").strip()
-        self.combo_win_voice.blockSignals(True)
-        self.combo_win_voice.clear()
-        self.combo_win_voice.addItem(WIN_AUTO_VOICE_LABEL, "")
+        parsed: List[Tuple[str, str]] = []
         names: List[str] = []
         for item in voices:
             if isinstance(item, dict):
@@ -2769,18 +3183,10 @@ class ControlPanel(QMainWindow):
             if not v_name:
                 continue
             names.append(v_name)
-            label = f"{v_name} ({v_culture})" if v_culture else v_name
-            self.combo_win_voice.addItem(label, v_name)
+            parsed.append((v_name, v_culture))
 
-        idx = self.combo_win_voice.findData(current_voice)
-        if idx >= 0:
-            self.combo_win_voice.setCurrentIndex(idx)
-        elif current_voice:
-            self.combo_win_voice.addItem(f"{current_voice}（未在本机检测到）", current_voice)
-            self.combo_win_voice.setCurrentIndex(self.combo_win_voice.count() - 1)
-        else:
-            self.combo_win_voice.setCurrentIndex(0)
-        self.combo_win_voice.blockSignals(False)
+        self._win_voices_list = parsed
+        self._retranslate_win_voice_combo()
 
         if not silent:
             self.append_log(
@@ -2788,9 +3194,9 @@ class ControlPanel(QMainWindow):
                 f"[系统音色] 发现 {len(names)} 个本机 Windows 语音：{', '.join(names) or '无'}",
             )
             if names:
-                self.toast.success(f"已刷新本机系统音色（共 {len(names)} 个）")
+                self.toast.success(t("tts.toast_win_voices_ok", count=len(names)))
             else:
-                self.toast.warning("未检测到已启用的 Windows 系统语音包")
+                self.toast.warning(t("tts.toast_win_voices_empty"))
         elif names:
             self.append_log("TTS", f"已自动检测本机 Windows 系统语音（共 {len(names)} 个）：{', '.join(names)}")
 
@@ -2798,9 +3204,9 @@ class ControlPanel(QMainWindow):
         self.btn_test_vision.setEnabled(True)
         self.vision_result_box.setPlainText(text)
         if text.startswith("测试成功"):
-            self.toast.success("识图测试成功")
+            self.toast.success(t("brain.toast_test_ok"))
         else:
-            self.toast.error("识图测试失败，请查看详情")
+            self.toast.error(t("brain.toast_test_fail"))
 
     def finish_tts_test(self) -> None:
         self.btn_test_tts.setEnabled(True)
@@ -2809,7 +3215,7 @@ class ControlPanel(QMainWindow):
         self._cached_memory_total = max(0, int(total_cached))
         shown_limit = int(self.spin_memory_size.value()) if not self._loading_ui else max(0, int(limit))
         used = min(self._cached_memory_total, shown_limit) if shown_limit > 0 else 0
-        self.lbl_memory_count.setText(f"已缓存 {used} / {shown_limit} 轮")
+        self.lbl_memory_count.setText(t("brain.mem_cached", used=used, limit=shown_limit))
         self._update_watch_summary()
 
     def append_log(self, level: str, message: str) -> None:

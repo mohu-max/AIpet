@@ -250,13 +250,22 @@ def normalize_openai_url(raw_url: str, kind: str = "chat") -> NormalizedEndpoint
 
 
 def format_endpoint_preview(raw_url: str, kind: str = "chat") -> str:
-    """生成 UI 实时预览文本。"""
+    """生成 UI 实时预览文本（随 i18n 当前语言切换）。"""
+    from i18n import t
+
     ep = normalize_openai_url(raw_url, kind=kind)
+    prefix = t("url.preview_prefix")
     if not ep.valid:
-        return f"实际请求：{ep.note or '地址格式无效'}"
+        note_map = {
+            "请输入 Base URL": t("url.note_empty"),
+            "请输入有效的 URL（# 前不能为空）": t("url.note_raw_empty"),
+            "请以 http:// 或 https:// 开头": t("url.note_scheme"),
+        }
+        note = note_map.get(ep.note, ep.note) if ep.note else t("url.preview_invalid")
+        return f"{prefix}{note}"
     if ep.force_raw:
-        return f"实际请求：{ep.final_endpoint}  （# 原样请求）"
-    return f"实际请求：{ep.final_endpoint}"
+        return f"{prefix}{ep.final_endpoint}{t('url.preview_raw_tag')}"
+    return f"{prefix}{ep.final_endpoint}"
 
 
 def sort_model_ids(model_ids: List[str], kind: str = "chat") -> List[str]:

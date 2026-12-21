@@ -30,6 +30,7 @@ def get_bundle_dir() -> Path:
 BASE_DIR = get_app_dir()
 BUNDLE_DIR = get_bundle_dir()
 CONFIG_PATH = BASE_DIR / "config.json"
+MEMORY_PATH = BASE_DIR / "memory.json"
 ASSETS_DIR = BASE_DIR / "assets"
 SKINS_DIR = ASSETS_DIR / "skins"
 BUILTIN_SKINS_DIR = ASSETS_DIR / "builtin_skins"
@@ -37,6 +38,8 @@ BUNDLE_BUILTIN_SKINS_DIR = BUNDLE_DIR / "assets" / "builtin_skins"
 CRASH_LOG_PATH = BASE_DIR / "aipet_crash.log"
 
 APP_NAME = "AIpet"
+APP_VERSION = "1.1.0"
+GITHUB_REPO = "mohu-max/AIpet"
 
 TTS_ENGINE_WINDOWS = "windows_tts"
 TTS_ENGINE_OPENAI = "openai_tts"
@@ -156,6 +159,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "ui": {
         "theme": "light",
+        "language": "zh",
     },
 }
 

@@ -802,6 +802,39 @@ QLabel#SavedBadge {{
     font-weight: 600;
 }}
 
+/* ==================== 版本更新推送通知栏 ==================== */
+QFrame#UpdateBanner {{
+    background-color: {p['bg_card']};
+    border: 1px solid {p['border']};
+    border-radius: 12px;
+}}
+
+QFrame#UpdateBanner[hasUpdate="true"] {{
+    background-color: {p['accent_soft']};
+    border: 1.5px solid {p['accent_border']};
+}}
+
+QLabel#UpdateVersionBadge {{
+    color: {p['accent_text']};
+    background-color: {p['accent_soft']};
+    border: 1px solid {p['accent_border']};
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 700;
+}}
+
+QLabel#UpdateTitleLabel {{
+    color: {p['text_primary']};
+    font-size: 12px;
+    font-weight: 700;
+}}
+
+QLabel#UpdateNotesLabel {{
+    color: {p['text_muted']};
+    font-size: 11px;
+}}
+
 /* 对话框、提示框与悬浮 Tooltip 保持双主题一致 */
 QToolTip {{
     background-color: {p['bg_card']};

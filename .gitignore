@@ -1,6 +1,7 @@
 # User config, runtime state & crash logs (never commit API keys or personal state)
 config.json
 usage_stats.json
+memory.json
 aipet_crash.log
 
 # User custom pet skins (keep repo copyright-clean)

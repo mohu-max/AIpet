@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from i18n import t
 from ui_theme import THEME_LIGHT, get_palette
 
 
@@ -326,6 +327,14 @@ class SectionCard(QFrame):
     def add_header_widget(self, widget: QWidget) -> None:
         self.header_row.addWidget(widget)
 
+    def set_title(self, title: str) -> None:
+        self.lbl_title.setText(title)
+        self.lbl_title.setVisible(bool(title))
+
+    def set_subtitle(self, subtitle: str) -> None:
+        self.lbl_subtitle.setText(subtitle)
+        self.lbl_subtitle.setVisible(bool(subtitle))
+
 
 class CollapsibleCard(QFrame):
     """与 SectionCard 风格完全统一的折叠式卡片容器，支持折叠态实时参数摘要。"""
@@ -389,6 +398,10 @@ class CollapsibleCard(QFrame):
         self.content_widget.setVisible(self._expanded)
         self._refresh_header_text()
         self.toggled.emit(self._expanded)
+
+    def set_title(self, title: str) -> None:
+        self._title = title
+        self._refresh_header_text()
 
     def set_summary(self, text: str) -> None:
         self.lbl_summary.setText(text)
@@ -584,7 +597,7 @@ class _CheckerPreview(QWidget):
             painter.drawPixmap(px, py, scaled)
         else:
             painter.setPen(QColor(p["text_muted"]))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "无预览")
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, t("skins.no_preview"))
 
 
 class SkinCard(QFrame):
@@ -631,7 +644,7 @@ class SkinCard(QFrame):
         root.addWidget(self.lbl_name)
 
         # 左上角「使用中」徽标（绝对悬浮定位在缩略图角上）
-        self.badge_active = QLabel("使用中", self)
+        self.badge_active = QLabel(t("skins.badge_active"), self)
         self.badge_active.setObjectName("SkinActiveBadge")
         self.badge_active.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.badge_active.setFixedSize(48, 20)
@@ -647,7 +660,7 @@ class SkinCard(QFrame):
             self.btn_del.setObjectName("SkinDeleteBtn")
             self.btn_del.setFixedSize(20, 20)
             self.btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.btn_del.setToolTip(f"删除立绘「{display_name}」")
+            self.btn_del.setToolTip(t("skins.delete_tip", name=display_name))
             self.btn_del.move(self.width() - 28, 12)
             self.btn_del.clicked.connect(lambda: self.delete_clicked.emit(self.skin_key))
             self.btn_del.raise_()
@@ -710,24 +723,37 @@ class KpiCard(QFrame):
         val_row.addStretch(1)
         root.addLayout(val_row)
 
-        self.lbl_meta = QLabel("请求 0 次 · 输入 0（缓存 0） · 输出 0（思考 0）", self)
+        self._last_bucket: Dict[str, Any] = {}
+        self.lbl_meta = QLabel("", self)
         self.lbl_meta.setObjectName("KpiMeta")
         self.lbl_meta.setWordWrap(True)
         self.lbl_meta.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         root.addWidget(self.lbl_meta)
+        self.update_bucket({})
 
     def set_title(self, title: str) -> None:
         self.lbl_title.setText(title)
 
+    def retranslate_ui(self) -> None:
+        self.update_bucket(self._last_bucket)
+
     def update_bucket(self, bucket: Dict[str, Any]) -> None:
-        req = int(bucket.get("requests", 0) or 0)
-        prompt = int(bucket.get("prompt_tokens", 0) or 0)
-        cached = int(bucket.get("cached_tokens", 0) or 0)
-        comp = int(bucket.get("completion_tokens", 0) or 0)
-        reason = int(bucket.get("reasoning_tokens", 0) or 0)
-        total = int(bucket.get("total_tokens", 0) or 0)
+        self._last_bucket = dict(bucket) if isinstance(bucket, dict) else {}
+        req = int(self._last_bucket.get("requests", 0) or 0)
+        prompt = int(self._last_bucket.get("prompt_tokens", 0) or 0)
+        cached = int(self._last_bucket.get("cached_tokens", 0) or 0)
+        comp = int(self._last_bucket.get("completion_tokens", 0) or 0)
+        reason = int(self._last_bucket.get("reasoning_tokens", 0) or 0)
+        total = int(self._last_bucket.get("total_tokens", 0) or 0)
 
         self.lbl_total.setText(f"{total:,}")
         self.lbl_meta.setText(
-            f"请求 {req:,} 次  ·  输入 {prompt:,}（缓存命中 {cached:,}）  ·  输出 {comp:,}（含思考 {reason:,}）"
+            t(
+                "logs.kpi_meta",
+                req=req,
+                prompt=prompt,
+                cached=cached,
+                comp=comp,
+                reason=reason,
+            )
         )

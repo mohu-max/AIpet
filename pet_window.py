@@ -54,6 +54,7 @@ from config import (
     BUNDLE_BUILTIN_SKINS_DIR,
     SKINS_DIR,
 )
+from i18n import t
 from screen_watcher import enforce_window_topmost, set_window_exclude_from_capture
 
 PET_STATES = ("idle", "think", "talk", "happy", "tease", "shock", "drag")
@@ -551,7 +552,7 @@ class ChatInputPopup(QWidget):
         self._shadow_margin = 10
         self._submitting = False
 
-        self.setWindowTitle(f"{APP_NAME} 对话")
+        self.setWindowTitle(t("chat.window_title", app_name=APP_NAME))
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -571,11 +572,11 @@ class ChatInputPopup(QWidget):
 
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("💬 和桌宠说句话")
-        title.setStyleSheet(
+        self.lbl_title = QLabel(t("chat.title"))
+        self.lbl_title.setStyleSheet(
             'font-family: "Microsoft YaHei UI"; font-size: 13px; font-weight: 700; color: #1E1B4B;'
         )
-        top_row.addWidget(title)
+        top_row.addWidget(self.lbl_title)
         top_row.addStretch(1)
 
         btn_close = QPushButton("×")
@@ -602,7 +603,7 @@ class ChatInputPopup(QWidget):
         root.addLayout(top_row)
 
         self.input_edit = QLineEdit()
-        self.input_edit.setPlaceholderText("想对桌宠说什么？（Enter 发送，Esc 关闭）")
+        self.input_edit.setPlaceholderText(t("chat.placeholder"))
         self.input_edit.setStyleSheet(
             """
             QLineEdit {
@@ -625,7 +626,7 @@ class ChatInputPopup(QWidget):
 
         bottom_row = QHBoxLayout()
         bottom_row.setContentsMargins(0, 0, 0, 0)
-        self.chk_screenshot = QCheckBox("附带当前屏幕截图")
+        self.chk_screenshot = QCheckBox(t("chat.attach_screenshot"))
         self.chk_screenshot.setChecked(True)
         self.chk_screenshot.setStyleSheet(
             """
@@ -640,7 +641,7 @@ class ChatInputPopup(QWidget):
         bottom_row.addWidget(self.chk_screenshot)
         bottom_row.addStretch(1)
 
-        self.btn_send = QPushButton("发送")
+        self.btn_send = QPushButton(t("chat.send"))
         self.btn_send.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_send.setStyleSheet(
             """
@@ -666,6 +667,14 @@ class ChatInputPopup(QWidget):
         bottom_row.addWidget(self.btn_send)
         root.addLayout(bottom_row)
 
+        self.adjustSize()
+
+    def retranslate_ui(self) -> None:
+        self.setWindowTitle(t("chat.window_title", app_name=APP_NAME))
+        self.lbl_title.setText(t("chat.title"))
+        self.input_edit.setPlaceholderText(t("chat.placeholder"))
+        self.chk_screenshot.setText(t("chat.attach_screenshot"))
+        self.btn_send.setText(t("chat.send"))
         self.adjustSize()
 
     def showEvent(self, event) -> None:
@@ -1123,6 +1132,9 @@ class PetWindow(QWidget):
     def set_paused_flag(self, paused: bool) -> None:
         self._is_paused = bool(paused)
 
+    def retranslate_ui(self) -> None:
+        self.chat_popup.retranslate_ui()
+
     def show_bubble(self, text: str) -> None:
         # 桌宠处于隐藏状态时绝不凭空弹气泡
         if not self.isVisible():
@@ -1263,42 +1275,42 @@ class PetWindow(QWidget):
             """
         )
 
-        act_chat = QAction("💬 和桌宠说句话", self)
+        act_chat = QAction(t("pet.menu_chat"), self)
         act_chat.triggered.connect(self.open_chat_popup)
         menu.addAction(act_chat)
 
         menu.addSeparator()
 
-        act_now = QAction("👀 立刻看屏吐槽一次", self)
+        act_now = QAction(t("pet.menu_roast"), self)
         act_now.triggered.connect(self.trigger_now_requested.emit)
         menu.addAction(act_now)
 
-        pause_label = "▶️ 恢复自动看屏" if self._is_paused else "⏸️ 暂停自动看屏"
+        pause_label = t("pet.menu_resume") if self._is_paused else t("pet.menu_pause")
         act_pause = QAction(pause_label, self)
         act_pause.triggered.connect(self.toggle_pause_requested.emit)
         menu.addAction(act_pause)
 
-        act_clear_mem = QAction("🧹 清空当前记忆", self)
+        act_clear_mem = QAction(t("pet.menu_clear_mem"), self)
         act_clear_mem.triggered.connect(self.clear_memory_requested.emit)
         menu.addAction(act_clear_mem)
 
         menu.addSeparator()
 
-        act_panel = QAction("⚙️ 打开后台控制台", self)
+        act_panel = QAction(t("pet.menu_panel"), self)
         act_panel.triggered.connect(self.open_panel_requested.emit)
         menu.addAction(act_panel)
 
-        act_reload = QAction("🔄 重新加载素材", self)
+        act_reload = QAction(t("pet.menu_reload"), self)
         act_reload.triggered.connect(self.reload_assets_requested.emit)
         menu.addAction(act_reload)
 
-        act_hide = QAction("🙈 隐藏小人", self)
+        act_hide = QAction(t("pet.menu_hide"), self)
         act_hide.triggered.connect(self.hide_pet_requested.emit)
         menu.addAction(act_hide)
 
         menu.addSeparator()
 
-        act_quit = QAction(f"❌ 退出 {APP_NAME}", self)
+        act_quit = QAction(t("pet.menu_quit", app_name=APP_NAME), self)
         act_quit.triggered.connect(self.quit_requested.emit)
         menu.addAction(act_quit)
 
