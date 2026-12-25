@@ -16,10 +16,11 @@
 - **智能看屏陪玩**：定时截屏并进行帧间画面变化率检测，画面静止时自动跳过请求，省钱防复读；支持 Windows 截屏隐身（`WDA_EXCLUDEFROMCAPTURE`），桌宠和气泡绝不自拍入镜。
 - **双向主动对话与记忆持久化（v1.1.0）**：右键桌宠或从系统托盘打开轻量悬浮输入框，随时和桌宠聊天，可选附带当前屏幕截图，支持排队防丢弃与多轮上下文记忆；记忆独立原子持久化至 `memory.json`，彻底关闭应用重启后依然保留上下文（调小或临时设 0 不销毁历史，仅手动点「清空当前记忆」时清空）。
 - **时间感知与前缀缓存保护（v1.2.0）**：每次看屏吐槽与主动对话仅在最新 `user` 消息末尾附带本地当前时间（如 `[当前时间: 2026-12-21 17:46 周一]`），严禁污染 `System Prompt` 或篡改历史记录，最大化 DeepSeek / OpenAI 的 KV / Prefix 缓存命中率，同时在 `memory.json` 中保留各轮原始时间戳。
-- **开箱即用双引擎 TTS 语音**：
+- **开箱即用三引擎 TTS 语音（v1.3.0）**：
   - **Windows 系统语音（离线兜底，默认首选）**：无需任何 API Key、零费用、不占显存，自动扫描本机中文/英文系统语音包并离线渲染为音频播放，下载即听。
-  - **OpenAI 兼容 TTS API**：支持 OpenAI、硅基流动等云端接口，以及本地自部署的 **Kokoro-FastAPI** / **CosyVoice 3** / **GPT-SoVITS** / **FishSpeech** 等 OpenAI 兼容服务；内置多渠道方案管理、一键拉取模型、多端点智能音色探测（`/audio/voices` → `/voices` → `/audio/voice/list`）、`instructions` 情绪指令透传（带 400/422 自动降级保护），以及默认 `180s`（可按渠道在 `10 ~ 600s` 手动调节）的长超时支持（v1.2.0）。
-  - 两种引擎共享统一播放器、**独立音量滑块**与**气泡/语音毫秒级同步**。
+  - **OpenAI 兼容 TTS API（深度适配硅基流动）**：支持 OpenAI、硅基流动等云端接口，以及本地自部署的 **Kokoro-FastAPI** / **CosyVoice 3** / **GPT-SoVITS** / **FishSpeech** 等 OpenAI 兼容服务；内置多渠道方案管理、一键拉取模型与音色（自动识别硅基流动并置顶用户云端音色 + 追加带模型前缀的 8 个官方预设）、情绪注入方式切换（同时兼容 `instructions` 字段与 `<|endofprompt|>` 文本前缀，保留 400/422 自动降级保护）、内置 **硅基流动参考音色上传与管理弹窗**，以及 `180s` 默认长超时（可按渠道在 `10 ~ 600s` 调节）。
+  - **阿里云百炼 (Qwen-Audio-TTS)（v1.3.0 新增）**：独立多渠道管理，支持北京 / 新加坡 / 法兰克福及自定义完整端点、业务空间 ID (`WorkspaceId`) 实时预览端点、`qwen-audio-3.1-tts-flash / plus` 与 `3.0` 系列模型、语速 / 格式 (`mp3`/`wav`) / 超时配置，以及折叠式高级设置（单数 `instruction` 情绪指令带 400 自动降级重试、`language_hints`、`sample_rate` 与默认开启的 `enable_markdown_filter`）。
+  - 三种引擎共享统一播放器、**独立音量滑块**与**气泡/语音毫秒级同步**。
 - **多角色人设工坊**：内置 3 套性格预设（古灵精怪吐槽搭子 / 严谨高效督学助手 / 软萌好奇小助手），支持新建、重命名、另存为以及「自动在人设末尾附加 JSON 输出格式要求」开关与自定义模板。
 - **通用 OpenAI 兼容大脑（VLM）**：支持任意 OpenAI Chat Completions 视觉接口， URL 自动补全（末尾加 `#` 原样直连）、多渠道方案管理、一键拉取模型列表、深度思考开关与思考强度配置、连续报错自动熔断保护。
 - **可视化外观立绘**：无自定义立绘时自动展示清爽可爱的程序自绘 Q 版占位小人；支持一键导入 `.png` / `.gif` / `.webp` 自定义立绘、卡片墙实时切换与 **30%～400%** 高清缩放（v1.2.0，大尺寸下自动优化 GIF 内存与气泡边缘避让）。
@@ -76,9 +77,28 @@ python main.py
 | 方案档位 | 适用人群 | 配置方式 | 特点 |
 | --- | --- | --- | --- |
 | **1. Windows 系统语音（离线兜底）** | **所有新手 / 开箱即用** | 保持默认引擎即可；点击「🔄 刷新系统音色」可选本机中文/英文语音包（如 `Microsoft Huihui Desktop`）并调节语速 | 零配置、免 API Key、离线免费、不占显卡显存 |
-| **2. 云端 OpenAI 兼容 API** | **零显卡 / 追求自然音色** | 切换引擎为 `OpenAI 兼容 TTS API`，填入 OpenAI、硅基流动等平台的 Base URL、API Key 与模型/音色 | 声音自然流畅，按量计费、不占本地算力 |
-| **3. 本地 Kokoro-FastAPI** | **零显卡或轻度本地部署** | 本地启动 Kokoro-FastAPI 后，选择 `OpenAI 兼容 TTS API`，Base URL 填 `http://127.0.0.1:8880/v1`（Key 留空），点「获取模型 / 获取音色」 | 开源轻量、CPU 亦可流畅运行、无接口费用 |
-| **4. 本地 CosyVoice 3 / GPT-SoVITS** | **有独立显卡 / 二次元高拟真音色克隆** | 另行部署支持 OpenAI `/v1/audio/speech` 的 **CosyVoice 3** 或 **GPT-SoVITS** API 服务，填入本地地址（如 `http://127.0.0.1:50000/v1`）即可一键拉取音色 | 还原度极高；若服务支持 `instructions`，可在高级设置填写 `用{emotion}的语气说` 透传 VLM 情绪 |
+| **2. 云端硅基流动 / OpenAI 兼容 API** | **零显卡 / 追求自然或云端克隆音色** | 切换引擎为 `OpenAI 兼容 TTS API`，填入 `https://api.siliconflow.cn/v1`、API Key 与模型（如 `FunAudioLLM/CosyVoice2-0.5B`），点「🔄 获取音色」或展开高级设置上传云端参考音色 | 自动拉取云端自建音色 + 8 个带模型前缀的官方预设；支持 `<|endofprompt|>` 情绪前缀与可视化音色管理 |
+| **3. 阿里云百炼 (Qwen-Audio-TTS)** | **零显卡 / 高拟真中文及多语种情绪表达** | 切换引擎为 `阿里云百炼 (Qwen-TTS)`，选择地域并填写 `WorkspaceId`（或自定义端点）、API Key、模型（默认 `qwen-audio-3.1-tts-flash`）与音色 ID（如 `longanhuan_v3.1`） | 独立多渠道方案，支持情绪 `instruction`（400 自动降级）、语言提示、采样率与 Markdown 符号自动过滤 |
+| **4. 本地 Kokoro-FastAPI** | **零显卡或轻度本地部署** | 本地启动 Kokoro-FastAPI 后，选择 `OpenAI 兼容 TTS API`，Base URL 填 `http://127.0.0.1:8880/v1`（Key 留空），点「获取模型 / 获取音色」 | 开源轻量、CPU 亦可流畅运行、无接口费用 |
+| **5. 本地 CosyVoice 3 / GPT-SoVITS** | **有独立显卡 / 二次元高拟真音色克隆** | 另行部署支持 OpenAI `/v1/audio/speech` 的 **CosyVoice 3** 或 **GPT-SoVITS** API 服务，填入本地地址（如 `http://127.0.0.1:50000/v1`）即可一键拉取音色 | 还原度极高；情绪注入方式选 `instructions 字段（默认）` 并填 `用{emotion}的语气说` 即可透传 VLM 情绪 |
+
+### 🎙️ 硅基流动参考音色上传与情绪前缀指南（v1.3.0）
+
+1. 在 **「🗣️ 嘴巴语音」** 页选择引擎 **`OpenAI 兼容 TTS API`**，填写 Base URL `https://api.siliconflow.cn/v1`、你的 API Key，以及 Model `FunAudioLLM/CosyVoice2-0.5B`。
+2. **直接使用官方预设音色**：点击 **「🔄 获取音色」**，AIpet 会优先拉取你已上传的云端音色并排在列表最前，随后自动追加带当前模型前缀的 8 个官方预设（如 `FunAudioLLM/CosyVoice2-0.5B:anna`、`...:alex` 等），选中即可直接发声。
+3. **上传制作自己的参考音色**：展开下方 **「高级设置」** 折叠卡片，点击 **「🎙️ 上传 / 管理云端参考音色（兼容硅基流动）」**（直接读取当前表单，无需先保存）：
+   - 选择一段 **8~10 秒、不超过 30 秒** 的清晰单人声本地音频（`.mp3` / `.wav` / `.opus` / `.pcm`）；
+   - 填写自定义音色名称（`customName`，建议仅含字母/数字/下划线/连字符）与该音频对应的准确文字内容（`text`）；
+   - 点击 **「☁️ 上传并制作音色」**，成功后会自动将生成的 `speech:...` URI 填入主界面 `Voice` 框并刷新下方列表，列表支持一键「选用」与二次确认「删除」。
+4. **开启 CosyVoice2 情绪控制**：在高级设置中将 **「情绪注入方式」** 切换为 **`文本前缀 <|endofprompt|>`**，并在「情绪指令模板」填写如 `用{emotion}的语气说`（留空则不拼接），发送时会自动拼成 `{rendered_emotion}<|endofprompt|>{text}` 且不再携带 `instructions` 字段。
+
+### ☁️ 阿里云百炼 (Qwen-Audio-TTS) 配置指南（v1.3.0）
+
+1. 在 **「🗣️ 嘴巴语音」** 页将 **「TTS 引擎」** 切换为 **`阿里云百炼 (Qwen-TTS)`**（支持独立的渠道方案保存 / 另存为 / 重命名 / 删除）。
+2. 选择 **服务地域**（华北2北京 `cn-beijing` / 新加坡 `ap-southeast-1` / 德国法兰克福 `eu-central-1`）并填写百炼控制台的 **业务空间 ID (`WorkspaceId`)**，下方会实时预览最终端点：
+   `https://{WorkspaceId}.{region}.maas.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer`（也可切换为「自定义完整端点 URL」手动指定）。
+3. 填入百炼 **API Key**，选择或手动输入模型（内置 `qwen-audio-3.1-tts-flash`、`qwen-audio-3.1-tts-plus`、`qwen-audio-3.0-tts-flash`、`qwen-audio-3.0-tts-plus`），并在 **Voice** 中选用示例音色 `longanhuan_v3.1` 或填入任意系统音色 ID / 音色复刻与音色设计返回的自定义音色 ID。
+4. 按需展开 **「高级设置」** 配置情绪指令模板（写入单数 `input.instruction`，若模型不支持返回 400 会自动去除该字段重试并记 `WARN`）、目标语言提示（`language_hints`）、采样率（`sample_rate`）与「自动过滤 Markdown」（默认开启）。
 
 ---
 

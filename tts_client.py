@@ -1,7 +1,8 @@
-"""嘴巴发声模块：双引擎 TTS 架构（Windows 原生 SAPI5 离线兜底 / OpenAI 兼容 TTS API）。"""
+"""嘴巴发声模块：三引擎 TTS 架构（Windows 原生 SAPI5 离线兜底 / OpenAI 兼容 TTS API / 阿里云百炼 Qwen-TTS）。"""
 
 from __future__ import annotations
 
+import base64
 import ctypes
 from ctypes import POINTER, Structure, Union, byref, c_byte, c_long, c_longlong, c_short, c_ubyte, c_uint, c_ulong, c_void_p, c_wchar_p, pointer, wintypes
 import os
@@ -20,8 +21,31 @@ import httpx
 import soundfile as sf
 from openai import APIStatusError, OpenAI
 
-from config import DEFAULT_OAI_TTS_TIMEOUT_SEC, TTS_ENGINE_OPENAI, TTS_ENGINE_WINDOWS
-from url_utils import VoiceFetchResult, fetch_openai_voices, is_local_url, normalize_openai_url
+from config import (
+    ALIYUN_TTS_MODELS,
+    ALIYUN_TTS_PRESET_VOICES,
+    ALIYUN_TTS_REGION_BEIJING,
+    DEFAULT_ALIYUN_TTS_TIMEOUT_SEC,
+    DEFAULT_OAI_TTS_TIMEOUT_SEC,
+    OAI_TTS_EMOTION_MODE_INSTRUCTIONS,
+    OAI_TTS_EMOTION_MODE_PREFIX,
+    TTS_ENGINE_ALIYUN,
+    TTS_ENGINE_OPENAI,
+    TTS_ENGINE_WINDOWS,
+    aliyun_model_has_no_system_voices,
+    aliyun_model_supports_markdown_filter,
+    clamp_aliyun_tts_rate,
+    get_aliyun_system_voice_ids,
+    normalize_aliyun_sample_rate,
+    normalize_oai_emotion_mode,
+)
+from url_utils import (
+    VoiceFetchResult,
+    build_aliyun_tts_endpoint,
+    fetch_openai_voices,
+    is_local_url,
+    normalize_openai_url,
+)
 
 
 def ensure_local_no_proxy() -> None:
@@ -578,13 +602,19 @@ class OpenAITTSClient:
         base_url: str,
         api_key: str = "",
         timeout_sec: float = 12.0,
+        model: str = "",
     ) -> VoiceFetchResult:
         ensure_local_no_proxy()
-        return fetch_openai_voices(base_url=base_url, api_key=api_key, timeout_sec=timeout_sec)
+        return fetch_openai_voices(
+            base_url=base_url,
+            api_key=api_key,
+            timeout_sec=timeout_sec,
+            model=model,
+        )
 
     @staticmethod
     def _build_instructions(instructions_template: str, emotion: str) -> str:
-        """按模板构造 OpenAI TTS 的 instructions 语气指令；模板留空时不传该字段。"""
+        """按模板构造 OpenAI TTS 的情绪指令文案；模板留空时返回空串。"""
         tmpl = (instructions_template or "").strip()
         if not tmpl:
             return ""
@@ -607,6 +637,7 @@ class OpenAITTSClient:
         timeout_sec: float = float(DEFAULT_OAI_TTS_TIMEOUT_SEC),
         emotion: str = "",
         instructions_template: str = "",
+        emotion_mode: str = OAI_TTS_EMOTION_MODE_INSTRUCTIONS,
     ) -> TTSResult:
         clean_text = (tts_text or "").strip()
         if not clean_text:
@@ -624,8 +655,22 @@ class OpenAITTSClient:
 
         ensure_local_no_proxy()
         raw_key = (api_key or "").strip()
-        instructions = self._build_instructions(instructions_template, emotion)
-        used_instructions = instructions
+        norm_mode = normalize_oai_emotion_mode(emotion_mode)
+        rendered_emotion = self._build_instructions(instructions_template, emotion)
+
+        if norm_mode == OAI_TTS_EMOTION_MODE_PREFIX:
+            send_instructions = ""
+            if rendered_emotion:
+                final_input_text = f"{rendered_emotion}<|endofprompt|>{clean_text}"
+                used_instructions = f"<|endofprompt|> {rendered_emotion}"
+            else:
+                final_input_text = clean_text
+                used_instructions = ""
+        else:
+            final_input_text = clean_text
+            send_instructions = rendered_emotion
+            used_instructions = rendered_emotion
+
         warnings: List[str] = []
 
         t0 = time.perf_counter()
@@ -637,17 +682,17 @@ class OpenAITTSClient:
             payload: Dict[str, Any] = {
                 "model": clean_model,
                 "voice": clean_voice,
-                "input": clean_text,
+                "input": final_input_text,
                 "speed": clamped_speed,
                 "response_format": fmt,
             }
-            if instructions:
-                payload["instructions"] = instructions
+            if send_instructions:
+                payload["instructions"] = send_instructions
 
             trust_env = not is_local_url(ep.final_endpoint)
             with httpx.Client(trust_env=trust_env, timeout=timeout_val, follow_redirects=True) as http:
                 http_resp = http.post(ep.final_endpoint, headers=headers, json=payload)
-                if instructions and http_resp.status_code in (400, 422):
+                if send_instructions and http_resp.status_code in (400, 422):
                     first_code = http_resp.status_code
                     payload.pop("instructions", None)
                     http_resp = http.post(ep.final_endpoint, headers=headers, json=payload)
@@ -678,7 +723,7 @@ class OpenAITTSClient:
                 kwargs: Dict[str, Any] = {
                     "model": clean_model,
                     "voice": clean_voice,
-                    "input": clean_text,
+                    "input": final_input_text,
                     "speed": clamped_speed,
                     "response_format": fmt,
                 }
@@ -695,9 +740,9 @@ class OpenAITTSClient:
 
             with httpx.Client(trust_env=trust_env, timeout=timeout_val, follow_redirects=True) as hc:
                 try:
-                    audio_bytes = _sdk_call(hc, instructions)
+                    audio_bytes = _sdk_call(hc, send_instructions)
                 except APIStatusError as exc:
-                    if instructions and exc.status_code in (400, 422):
+                    if send_instructions and exc.status_code in (400, 422):
                         first_code = exc.status_code
                         audio_bytes = _sdk_call(hc, "")
                         used_instructions = ""
@@ -731,15 +776,283 @@ class OpenAITTSClient:
         )
 
 
-# ==================== 统一双引擎路由器 ====================
+# ==================== 后端 3：阿里云百炼 (Qwen-Audio-TTS) ====================
+
+
+class AliyunQwenTTSClient:
+    """阿里云百炼 Qwen-Audio-TTS 非流式客户端（两步法：POST 合成取 URL -> GET 下载音频）。"""
+
+    @staticmethod
+    def _build_instruction(instruction_template: str, emotion: str) -> str:
+        tmpl = (instruction_template or "").strip()
+        if not tmpl:
+            return ""
+        emo = (emotion or "").strip() or "自然"
+        if "{emotion}" in tmpl:
+            inst = tmpl.replace("{emotion}", emo)
+        else:
+            inst = tmpl
+        return inst.replace("<|endofprompt|>", "").strip()
+
+    @staticmethod
+    def _parse_json_safe(resp: httpx.Response) -> Optional[Dict[str, Any]]:
+        try:
+            data = resp.json()
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    @classmethod
+    def _extract_error(cls, resp: httpx.Response, parsed: Optional[Dict[str, Any]] = None) -> Tuple[str, str]:
+        data = parsed if parsed is not None else cls._parse_json_safe(resp)
+        if isinstance(data, dict):
+            code = str(data.get("code") or "").strip()
+            msg = str(data.get("message") or data.get("msg") or "").strip()
+            if code or msg:
+                return code or f"HTTP_{resp.status_code}", msg or (resp.reason_phrase or "Request failed")
+        text = (resp.text or "").strip()[:300]
+        return f"HTTP_{resp.status_code}", text or (resp.reason_phrase or "Request failed")
+
+    @staticmethod
+    def _extract_audio_target(data: Dict[str, Any]) -> Tuple[str, str]:
+        """从响应 JSON 中提取 (audio_url, audio_base64_data)。"""
+        output = data.get("output")
+        if not isinstance(output, dict):
+            return "", ""
+        audio = output.get("audio")
+        if not isinstance(audio, dict):
+            return "", ""
+        url = str(audio.get("url") or "").strip()
+        b64_data = str(audio.get("data") or "").strip()
+        return url, b64_data
+
+    def synthesize(
+        self,
+        tts_text: str,
+        region: str = ALIYUN_TTS_REGION_BEIJING,
+        workspace_id: str = "",
+        custom_url: str = "",
+        api_key: str = "",
+        model: str = ALIYUN_TTS_MODELS[0],
+        voice: str = ALIYUN_TTS_PRESET_VOICES[0],
+        rate: float = 1.0,
+        response_format: str = "mp3",
+        timeout_sec: float = float(DEFAULT_ALIYUN_TTS_TIMEOUT_SEC),
+        emotion: str = "",
+        instruction_template: str = "",
+        language_hints: Any = "",
+        sample_rate: Any = 0,
+        enable_markdown_filter: bool = True,
+    ) -> TTSResult:
+        clean_text = (tts_text or "").strip()
+        if not clean_text:
+            raise ValueError("待合成文本为空")
+
+        endpoint, valid, note_key = build_aliyun_tts_endpoint(region, workspace_id, custom_url)
+        if not valid or not endpoint:
+            raise ValueError(f"阿里云百炼 TTS 端点配置无效：{note_key or '请检查地域与业务空间 ID'}")
+
+        clean_key = (api_key or "").strip()
+        if not clean_key:
+            raise ValueError("请先填写阿里云百炼 API Key")
+
+        clean_model = (model or ALIYUN_TTS_MODELS[0]).strip()
+        clean_voice = (voice or "").strip()
+        if not clean_voice:
+            if aliyun_model_has_no_system_voices(clean_model):
+                raise ValueError(
+                    f"模型 {clean_model} 无系统预设音色，请先点击「获取音色」或在下方「音色复刻 / 音色设计管理」中创建/选择自定义音色"
+                )
+            compat_voices = get_aliyun_system_voice_ids(clean_model)
+            clean_voice = compat_voices[0] if compat_voices else ALIYUN_TTS_PRESET_VOICES[0]
+        fmt = (response_format or "mp3").strip().lower()
+        if fmt not in ("mp3", "wav"):
+            fmt = "mp3"
+        clamped_rate = clamp_aliyun_tts_rate(rate, default=1.0)
+        timeout_val = max(1.0, float(timeout_sec))
+        sr_val = normalize_aliyun_sample_rate(sample_rate)
+
+        if isinstance(language_hints, list):
+            lang_hint = str(language_hints[0]).strip().lower() if language_hints else ""
+        else:
+            lang_hint = str(language_hints or "").strip().lower()
+
+        instruction = self._build_instruction(instruction_template, emotion)
+        used_instruction = instruction
+        warnings: List[str] = []
+
+        input_obj: Dict[str, Any] = {
+            "text": clean_text,
+            "voice": clean_voice,
+            "format": fmt,
+            "rate": clamped_rate,
+        }
+        # cosyvoice-v2 官方不支持 enable_markdown_filter，默认不传
+        if aliyun_model_supports_markdown_filter(clean_model):
+            input_obj["enable_markdown_filter"] = bool(enable_markdown_filter)
+        if instruction:
+            input_obj["instruction"] = instruction
+        if lang_hint:
+            input_obj["language_hints"] = [lang_hint]
+        if sr_val > 0:
+            input_obj["sample_rate"] = sr_val
+
+        payload: Dict[str, Any] = {
+            "model": clean_model,
+            "input": input_obj,
+        }
+        headers = {
+            "Authorization": f"Bearer {clean_key}",
+            "Content-Type": "application/json",
+        }
+
+        ensure_local_no_proxy()
+        t0 = time.perf_counter()
+
+        # 步骤 1：POST 非流式合成请求，提取 output.audio.url
+        trust_env_post = not is_local_url(endpoint)
+        with httpx.Client(trust_env=trust_env_post, timeout=timeout_val, follow_redirects=True) as http:
+            try:
+                http_resp = http.post(endpoint, headers=headers, json=payload)
+            except httpx.RequestError as exc:
+                raise RuntimeError(f"无法连接阿里云百炼 TTS 服务 [{endpoint}]：{exc}") from exc
+
+            parsed = self._parse_json_safe(http_resp)
+            audio_url, audio_b64 = self._extract_audio_target(parsed) if parsed else ("", "")
+            current_input = dict(input_obj)
+
+            # 若携带 instruction 且返回 400（或 HTTP 200 但返回参数错误且无音频），自动移除 instruction 重试一次
+            should_retry_without_inst = False
+            if instruction:
+                if http_resp.status_code == 400:
+                    should_retry_without_inst = True
+                elif (
+                    http_resp.status_code < 400
+                    and not audio_url
+                    and not audio_b64
+                    and isinstance(parsed, dict)
+                    and parsed.get("code")
+                    and str(parsed.get("code")).lower() not in ("invalidapikey", "unauthorized", "accessdenied", "throttling")
+                ):
+                    should_retry_without_inst = True
+
+            if should_retry_without_inst:
+                first_code, first_msg = self._extract_error(http_resp, parsed)
+                current_input = {k: v for k, v in current_input.items() if k != "instruction"}
+                retry_payload = {"model": clean_model, "input": current_input}
+                try:
+                    retry_resp = http.post(endpoint, headers=headers, json=retry_payload)
+                except httpx.RequestError as exc:
+                    raise RuntimeError(f"阿里云百炼 TTS 降级重试失败 [{endpoint}]：{exc}") from exc
+                retry_parsed = self._parse_json_safe(retry_resp)
+                retry_url, retry_b64 = self._extract_audio_target(retry_parsed) if retry_parsed else ("", "")
+                http_resp = retry_resp
+                parsed = retry_parsed
+                audio_url, audio_b64 = retry_url, retry_b64
+                if retry_resp.status_code < 400 and (retry_url or retry_b64):
+                    used_instruction = ""
+                    warnings.append(
+                        f"阿里云百炼 TTS 拒绝了 instruction 参数（{first_code}: {first_msg}），"
+                        "已自动移除 instruction 重试成功。"
+                    )
+
+            # 若仍为 HTTP 400 且携带了可选扩展字段，安全移除可选扩展字段再重试一次防模型参数差异报错
+            optional_ext_keys = ("enable_markdown_filter", "language_hints", "sample_rate")
+            present_ext = [k for k in optional_ext_keys if k in current_input]
+            if http_resp.status_code == 400 and present_ext and not (audio_url or audio_b64):
+                ext_code, ext_msg = self._extract_error(http_resp, parsed)
+                stripped_input = {k: v for k, v in current_input.items() if k not in optional_ext_keys}
+                retry_ext_payload = {"model": clean_model, "input": stripped_input}
+                try:
+                    retry_ext_resp = http.post(endpoint, headers=headers, json=retry_ext_payload)
+                except httpx.RequestError as exc:
+                    raise RuntimeError(f"阿里云百炼 TTS 扩展参数降级重试失败 [{endpoint}]：{exc}") from exc
+                retry_ext_parsed = self._parse_json_safe(retry_ext_resp)
+                retry_ext_url, retry_ext_b64 = (
+                    self._extract_audio_target(retry_ext_parsed) if retry_ext_parsed else ("", "")
+                )
+                if retry_ext_resp.status_code < 400 and (retry_ext_url or retry_ext_b64):
+                    http_resp = retry_ext_resp
+                    parsed = retry_ext_parsed
+                    audio_url, audio_b64 = retry_ext_url, retry_ext_b64
+                    if "instruction" not in stripped_input:
+                        used_instruction = ""
+                    warnings.append(
+                        f"阿里云百炼 TTS 拒绝了扩展参数（{ext_code}: {ext_msg}），"
+                        f"已自动移除 {', '.join(present_ext)} 重试成功。"
+                    )
+
+        if http_resp.status_code >= 400:
+            err_code, err_msg = self._extract_error(http_resp, parsed)
+            raise RuntimeError(
+                f"阿里云百炼 TTS 请求失败（HTTP {http_resp.status_code} | code={err_code}）：{err_msg}"
+            )
+
+        if not isinstance(parsed, dict):
+            raise RuntimeError(
+                f"阿里云百炼 TTS 返回了非 JSON 响应（HTTP {http_resp.status_code}）：{http_resp.text.strip()[:200]}"
+            )
+
+        if not audio_url and not audio_b64:
+            err_code, err_msg = self._extract_error(http_resp, parsed)
+            if parsed.get("code") or parsed.get("message"):
+                raise RuntimeError(f"阿里云百炼 TTS 合成失败（code={err_code}）：{err_msg}")
+            raise RuntimeError(f"阿里云百炼 TTS 响应中缺少 output.audio.url：{str(parsed)[:240]}")
+
+        # 步骤 2：GET 下载完整音频字节流（严禁附带百炼 Authorization 头，避免 OSS 预签名链接拒绝）
+        audio_bytes = b""
+        if audio_url:
+            trust_env_get = not is_local_url(audio_url)
+            with httpx.Client(trust_env=trust_env_get, timeout=timeout_val, follow_redirects=True) as dl_http:
+                try:
+                    dl_resp = dl_http.get(audio_url)
+                except httpx.RequestError as exc:
+                    raise RuntimeError(f"下载阿里云百炼合成音频失败 [{audio_url}]：{exc}") from exc
+            if dl_resp.status_code >= 400:
+                detail = (dl_resp.text or "").strip()[:240]
+                raise RuntimeError(
+                    f"下载阿里云百炼合成音频失败（HTTP {dl_resp.status_code}）：{detail or dl_resp.reason_phrase}"
+                )
+            audio_bytes = dl_resp.content
+        elif audio_b64:
+            try:
+                audio_bytes = base64.b64decode(audio_b64)
+            except Exception as exc:
+                raise RuntimeError(f"解码阿里云百炼 Base64 音频数据失败：{exc}") from exc
+
+        if not audio_bytes:
+            raise RuntimeError("阿里云百炼 TTS 返回了空音频数据")
+
+        job_dir = _make_job_dir("aliyun_tts")
+        raw_path = job_dir / f"speech.{fmt}"
+        out_wav = job_dir / "output.wav"
+        try:
+            raw_path.write_bytes(audio_bytes)
+            playable = _ensure_playable_audio(raw_path, out_wav)
+        except Exception:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
+        elapsed = time.perf_counter() - t0
+        return TTSResult(
+            wav_path=playable,
+            elapsed_sec=elapsed,
+            used_spk=f"{clean_model}/{clean_voice}",
+            instruct_used=used_instruction,
+            engine=TTS_ENGINE_ALIYUN,
+            warnings=warnings,
+        )
+
+
+# ==================== 统一三引擎路由器 ====================
 
 
 class TTSRouter:
-    """统一 TTS 入口：按配置路由到 Windows 原生 SAPI5 离线语音或 OpenAI 兼容 TTS API。"""
+    """统一 TTS 入口：按配置路由到 Windows 原生 SAPI5 / OpenAI 兼容 TTS / 阿里云百炼 Qwen-TTS。"""
 
     def __init__(self) -> None:
         self.windows_tts = WindowsSystemTTSClient()
         self.openai_tts = OpenAITTSClient()
+        self.aliyun_tts = AliyunQwenTTSClient()
 
     def list_windows_voices(self, timeout_sec: float = 15.0) -> List[WindowsVoiceInfo]:
         return self.windows_tts.list_voices(timeout_sec=timeout_sec)
@@ -749,8 +1062,14 @@ class TTSRouter:
         base_url: str,
         api_key: str = "",
         timeout_sec: float = 12.0,
+        model: str = "",
     ) -> VoiceFetchResult:
-        return self.openai_tts.fetch_voices(base_url=base_url, api_key=api_key, timeout_sec=timeout_sec)
+        return self.openai_tts.fetch_voices(
+            base_url=base_url,
+            api_key=api_key,
+            timeout_sec=timeout_sec,
+            model=model,
+        )
 
     def synthesize_from_config(self, tts_text: str, emotion: str, tts_cfg: Dict[str, Any]) -> TTSResult:
         engine = str(tts_cfg.get("engine", TTS_ENGINE_WINDOWS)).strip()
@@ -768,6 +1087,27 @@ class TTSRouter:
                 timeout_sec=float(oai.get("timeout_sec", DEFAULT_OAI_TTS_TIMEOUT_SEC)),
                 emotion=emotion,
                 instructions_template=str(oai.get("instructions_template", "")),
+                emotion_mode=str(oai.get("emotion_mode", OAI_TTS_EMOTION_MODE_INSTRUCTIONS)),
+            )
+
+        if engine == TTS_ENGINE_ALIYUN:
+            ali = tts_cfg.get("aliyun", {})
+            return self.aliyun_tts.synthesize(
+                tts_text=tts_text,
+                region=str(ali.get("region", ALIYUN_TTS_REGION_BEIJING)),
+                workspace_id=str(ali.get("workspace_id", "")),
+                custom_url=str(ali.get("custom_url", "")),
+                api_key=str(ali.get("api_key", "")),
+                model=str(ali.get("model", ALIYUN_TTS_MODELS[0])),
+                voice=str(ali.get("voice", "")),
+                rate=float(ali.get("rate", 1.0)),
+                response_format=str(ali.get("format", "mp3")),
+                timeout_sec=float(ali.get("timeout_sec", DEFAULT_ALIYUN_TTS_TIMEOUT_SEC)),
+                emotion=emotion,
+                instruction_template=str(ali.get("instruction_template", "")),
+                language_hints=ali.get("language_hints", ""),
+                sample_rate=ali.get("sample_rate", 0),
+                enable_markdown_filter=bool(ali.get("enable_markdown_filter", True)),
             )
 
         # 默认：Windows 系统语音（离线兜底）

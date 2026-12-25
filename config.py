@@ -8,7 +8,7 @@ import os
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Tuple
 
 
 def get_app_dir() -> Path:
@@ -38,7 +38,7 @@ BUNDLE_BUILTIN_SKINS_DIR = BUNDLE_DIR / "assets" / "builtin_skins"
 CRASH_LOG_PATH = BASE_DIR / "aipet_crash.log"
 
 APP_NAME = "AIpet"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 GITHUB_REPO = "mohu-max/AIpet"
 
 PET_SCALE_MIN = 30
@@ -48,12 +48,177 @@ DEFAULT_OAI_TTS_TIMEOUT_SEC = 180
 OAI_TTS_TIMEOUT_MIN = 10
 OAI_TTS_TIMEOUT_MAX = 600
 
+OAI_TTS_EMOTION_MODE_INSTRUCTIONS = "instructions"
+OAI_TTS_EMOTION_MODE_PREFIX = "prefix_endofprompt"
+OAI_TTS_EMOTION_MODES = (
+    OAI_TTS_EMOTION_MODE_INSTRUCTIONS,
+    OAI_TTS_EMOTION_MODE_PREFIX,
+)
+
+DEFAULT_ALIYUN_TTS_TIMEOUT_SEC = 180
+ALIYUN_TTS_TIMEOUT_MIN = 10
+ALIYUN_TTS_TIMEOUT_MAX = 600
+ALIYUN_TTS_RATE_MIN = 0.5
+ALIYUN_TTS_RATE_MAX = 2.0
+
+ALIYUN_TTS_REGION_BEIJING = "cn-beijing"
+ALIYUN_TTS_REGION_SINGAPORE = "ap-southeast-1"
+ALIYUN_TTS_REGION_FRANKFURT = "eu-central-1"
+ALIYUN_TTS_REGION_CUSTOM = "custom"
+ALIYUN_TTS_REGIONS = (
+    ALIYUN_TTS_REGION_BEIJING,
+    ALIYUN_TTS_REGION_SINGAPORE,
+    ALIYUN_TTS_REGION_FRANKFURT,
+    ALIYUN_TTS_REGION_CUSTOM,
+)
+
+ALIYUN_TTS_MODELS = (
+    "qwen-audio-3.1-tts-flash",
+    "qwen-audio-3.1-tts-plus",
+    "qwen-audio-3.0-tts-flash",
+    "qwen-audio-3.0-tts-plus",
+    "cosyvoice-v3-flash",
+    "cosyvoice-v3-plus",
+    "cosyvoice-v3.5-flash",
+    "cosyvoice-v3.5-plus",
+    "cosyvoice-v2",
+)
+ALIYUN_TTS_NO_SYSTEM_VOICE_MODELS = (
+    "cosyvoice-v3.5-flash",
+    "cosyvoice-v3.5-plus",
+)
+ALIYUN_TTS_NO_DESIGN_MODELS = (
+    "qwen-audio-3.0-tts-flash",
+    "qwen-audio-3.0-tts-plus",
+    "cosyvoice-v2",
+)
+ALIYUN_TTS_NO_MARKDOWN_FILTER_MODELS = (
+    "cosyvoice-v2",
+)
+
+# 阿里云百炼内置「模型 -> 兼容系统音色」映射表：(voice_id, zh_desc, en_desc)
+_ALIYUN_V31_FLAGSHIP_VOICES = (
+    ("longanhuan_v3.1", "龙安欢 · 多语种/方言旗舰", "Longanhuan · Multilingual Flagship"),
+    ("longanlingxin_v3.1", "龙安灵心 · 多语种/方言旗舰", "Longanlingxin · Multilingual Flagship"),
+    ("xunanchuan_v3.1", "许南川 · 多语种/方言旗舰", "Xunanchuan · Multilingual Flagship"),
+    ("longanfengyue_v3.1", "龙安风悦 · 多语种/方言旗舰", "Longanfengyue · Multilingual Flagship"),
+)
+
+ALIYUN_TTS_MODEL_SYSTEM_VOICES: Dict[str, Tuple[Tuple[str, str, str], ...]] = {
+    "qwen-audio-3.1-tts-plus": _ALIYUN_V31_FLAGSHIP_VOICES,
+    "qwen-audio-3.1-tts-flash": _ALIYUN_V31_FLAGSHIP_VOICES + (
+        ("longanqian_v3.1", "龙安倩 · 精品女声", "Longanqian · Featured Female"),
+        ("Emily_v3.1", "Emily · 英文/多语种女声", "Emily · Multilingual Female"),
+        ("Luna_v3.1", "Luna · 英文/多语种女声", "Luna · Multilingual Female"),
+        ("Eric_v3.1", "Eric · 英文/多语种男声", "Eric · Multilingual Male"),
+        ("Luca_v3.1", "Luca · 英文/多语种男声", "Luca · Multilingual Male"),
+    ),
+    "qwen-audio-3.0-tts-plus": (
+        ("longanlingxin", "龙安灵心", "Longanlingxin"),
+        ("longanlufeng", "龙安陆风", "Longanlufeng"),
+    ),
+    "qwen-audio-3.0-tts-flash": (
+        ("longanhuan_v3.6", "龙安欢", "Longanhuan"),
+        ("longanfengyue", "龙安风悦", "Longanfengyue"),
+        ("longanyuanfei", "龙安远飞", "Longanyuanfei"),
+        ("longanlingxi", "龙安灵汐", "Longanlingxi"),
+        ("longanxiaoxin", "龙安小新", "Longanxiaoxin"),
+        ("longjielidou_v3.6", "龙杰力豆", "Longjielidou"),
+        ("longpaopao_v3.6", "龙泡泡", "Longpaopao"),
+        ("longhuohuo_v3.6", "龙火火", "Longhuohuo"),
+        ("longchuanshu_v3.6", "龙川书", "Longchuanshu"),
+        ("loongmary", "LoongMary", "LoongMary"),
+        ("loongeva_v3.6", "LoongEva", "LoongEva"),
+        ("loongjohn", "LoongJohn", "LoongJohn"),
+    ),
+    "cosyvoice-v3-flash": (
+        ("longanyang", "龙安洋", "Longanyang"),
+        ("longanhuan_v3", "龙安欢 v3", "Longanhuan v3"),
+        ("longanhuan", "龙安欢", "Longanhuan"),
+        ("longhuhu_v3", "龙呼呼 v3", "Longhuhu v3"),
+        ("longpaopao_v3", "龙泡泡 v3", "Longpaopao v3"),
+        ("longjielidou_v3", "龙杰力豆 v3", "Longjielidou v3"),
+    ),
+    "cosyvoice-v3-plus": (
+        ("longanhuan", "龙安欢", "Longanhuan"),
+        ("longanyang", "龙安洋", "Longanyang"),
+    ),
+    "cosyvoice-v3.5-flash": (),
+    "cosyvoice-v3.5-plus": (),
+    "cosyvoice-v2": (
+        ("longxiaochun_v2", "龙小淳 v2", "Longxiaochun v2"),
+        ("longxiaoxia_v2", "龙小夏 v2", "Longxiaoxia v2"),
+        ("longwan_v2", "龙婉 v2", "Longwan v2"),
+        ("longyingxiao", "龙映晓", "Longyingxiao"),
+    ),
+}
+
+_ALL_KNOWN_ALIYUN_SYSTEM_VOICE_IDS = frozenset(
+    vid
+    for entries in ALIYUN_TTS_MODEL_SYSTEM_VOICES.values()
+    for (vid, _zh, _en) in entries
+)
+
+ALIYUN_TTS_PRESET_VOICES = ("longanhuan_v3.1",)
+ALIYUN_TTS_FORMATS = ("mp3", "wav")
+ALIYUN_TTS_LANGUAGE_HINTS = ("", "zh", "en", "ja", "ko", "fr", "de", "es", "ru")
+ALIYUN_TTS_SAMPLE_RATES = (0, 24000, 22050, 44100, 48000, 16000)
+
+
+def get_aliyun_system_voices(model: str) -> Tuple[Tuple[str, str, str], ...]:
+    """返回指定百炼模型兼容的内置系统音色元组 (voice_id, zh_desc, en_desc)。"""
+    key = (model or "").strip()
+    return ALIYUN_TTS_MODEL_SYSTEM_VOICES.get(key, ())
+
+
+def get_aliyun_system_voice_ids(model: str) -> List[str]:
+    """返回指定百炼模型兼容的纯系统音色 ID 列表。"""
+    return [vid for (vid, _zh, _en) in get_aliyun_system_voices(model)]
+
+
+def get_all_known_aliyun_system_voice_ids() -> frozenset:
+    """返回全部已知百炼内置系统音色 ID 集合（用于检测跨模型混用）。"""
+    return _ALL_KNOWN_ALIYUN_SYSTEM_VOICE_IDS
+
+
+def aliyun_model_has_no_system_voices(model: str) -> bool:
+    """判断该百炼模型是否无系统预设音色（仅支持复刻/设计自定义音色）。"""
+    return (model or "").strip().lower() in ALIYUN_TTS_NO_SYSTEM_VOICE_MODELS
+
+
+def aliyun_model_supports_voice_design(model: str) -> bool:
+    """判断该百炼模型是否支持文字捏音色（Voice Design）。"""
+    return (model or "").strip().lower() not in ALIYUN_TTS_NO_DESIGN_MODELS
+
+
+def aliyun_model_supports_markdown_filter(model: str) -> bool:
+    """判断该百炼模型是否支持 enable_markdown_filter 参数。"""
+    return (model or "").strip().lower() not in ALIYUN_TTS_NO_MARKDOWN_FILTER_MODELS
+
+
+def is_aliyun_voice_incompatible_system_voice(model: str, voice: str) -> bool:
+    """
+    判断某个 voice 是否明显是“属于其他百炼模型的系统预设音色”且与当前 model 不兼容。
+    自定义/复刻/未知手输音色返回 False，不误拦截。
+    """
+    clean_model = (model or "").strip()
+    clean_voice = (voice or "").strip()
+    if not clean_voice or clean_model not in ALIYUN_TTS_MODEL_SYSTEM_VOICES:
+        return False
+    if clean_voice not in _ALL_KNOWN_ALIYUN_SYSTEM_VOICE_IDS:
+        return False
+    compat_ids = {vid for (vid, _zh, _en) in ALIYUN_TTS_MODEL_SYSTEM_VOICES[clean_model]}
+    return clean_voice not in compat_ids
+
+
 TTS_ENGINE_WINDOWS = "windows_tts"
 TTS_ENGINE_OPENAI = "openai_tts"
+TTS_ENGINE_ALIYUN = "aliyun_tts"
 
 TTS_ENGINE_OPTIONS = [
     (TTS_ENGINE_WINDOWS, "Windows 系统语音 (离线兜底)"),
     (TTS_ENGINE_OPENAI, "OpenAI 兼容 TTS API"),
+    (TTS_ENGINE_ALIYUN, "阿里云百炼 (Qwen / CosyVoice TTS)"),
 ]
 
 DEFAULT_FORMAT_PROMPT = """【输出格式要求】
@@ -110,8 +275,25 @@ OAI_TTS_CHANNEL_KEYS = (
     "voice",
     "speed",
     "response_format",
+    "emotion_mode",
     "instructions_template",
     "timeout_sec",
+)
+
+ALIYUN_TTS_CHANNEL_KEYS = (
+    "region",
+    "workspace_id",
+    "custom_url",
+    "api_key",
+    "model",
+    "voice",
+    "rate",
+    "format",
+    "timeout_sec",
+    "instruction_template",
+    "language_hints",
+    "sample_rate",
+    "enable_markdown_filter",
 )
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -154,8 +336,26 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "voice": "alloy",
             "speed": 1.0,
             "response_format": "mp3",
+            "emotion_mode": OAI_TTS_EMOTION_MODE_INSTRUCTIONS,
             "instructions_template": "",
             "timeout_sec": DEFAULT_OAI_TTS_TIMEOUT_SEC,
+        },
+        "aliyun": {
+            "active_channel": DEFAULT_CHANNEL_NAME,
+            "channels": {},
+            "region": ALIYUN_TTS_REGION_BEIJING,
+            "workspace_id": "",
+            "custom_url": "",
+            "api_key": "",
+            "model": ALIYUN_TTS_MODELS[0],
+            "voice": ALIYUN_TTS_PRESET_VOICES[0],
+            "rate": 1.0,
+            "format": "mp3",
+            "timeout_sec": DEFAULT_ALIYUN_TTS_TIMEOUT_SEC,
+            "instruction_template": "",
+            "language_hints": "",
+            "sample_rate": 0,
+            "enable_markdown_filter": True,
         },
     },
     "pet": {
@@ -202,6 +402,43 @@ def clamp_oai_tts_timeout(value: Any, default: int = DEFAULT_OAI_TTS_TIMEOUT_SEC
     return max(OAI_TTS_TIMEOUT_MIN, min(OAI_TTS_TIMEOUT_MAX, num))
 
 
+def normalize_oai_emotion_mode(value: Any) -> str:
+    """归一化 OpenAI 兼容 TTS 情绪注入方式，非法值安全回退为 instructions。"""
+    mode = str(value or "").strip().lower()
+    if mode == OAI_TTS_EMOTION_MODE_PREFIX:
+        return OAI_TTS_EMOTION_MODE_PREFIX
+    return OAI_TTS_EMOTION_MODE_INSTRUCTIONS
+
+
+def clamp_aliyun_tts_timeout(value: Any, default: int = DEFAULT_ALIYUN_TTS_TIMEOUT_SEC) -> int:
+    """校验并将阿里云百炼 TTS 请求超时时间钳制在合法范围（10 ~ 600 秒）。"""
+    try:
+        num = int(round(float(value)))
+    except Exception:
+        num = default
+    return max(ALIYUN_TTS_TIMEOUT_MIN, min(ALIYUN_TTS_TIMEOUT_MAX, num))
+
+
+def clamp_aliyun_tts_rate(value: Any, default: float = 1.0) -> float:
+    """校验并将阿里云百炼 TTS 语速钳制在合法范围（0.5 ~ 2.0）。"""
+    try:
+        num = float(value)
+    except Exception:
+        num = default
+    return round(max(ALIYUN_TTS_RATE_MIN, min(ALIYUN_TTS_RATE_MAX, num)), 2)
+
+
+def normalize_aliyun_sample_rate(value: Any) -> int:
+    """归一化阿里云百炼采样率（0 表示默认不传，否则返回非负整数）。"""
+    if value is None or value == "":
+        return 0
+    try:
+        num = int(round(float(value)))
+    except Exception:
+        return 0
+    return num if num > 0 else 0
+
+
 def _extract_oai_tts_channel(
     source: Dict[str, Any],
     fallback_timeout: int = DEFAULT_OAI_TTS_TIMEOUT_SEC,
@@ -215,10 +452,62 @@ def _extract_oai_tts_channel(
         "voice": str(source.get("voice", defaults["voice"])).strip() or "alloy",
         "speed": float(source.get("speed", defaults["speed"])),
         "response_format": str(source.get("response_format", defaults["response_format"])).strip().lower() or "mp3",
+        "emotion_mode": normalize_oai_emotion_mode(source.get("emotion_mode", defaults["emotion_mode"])),
         "instructions_template": str(
             source.get("instructions_template", defaults["instructions_template"])
         ).strip(),
         "timeout_sec": clamp_oai_tts_timeout(raw_timeout, default=fallback_timeout),
+    }
+
+
+def _extract_aliyun_tts_channel(
+    source: Dict[str, Any],
+    fallback_timeout: int = DEFAULT_ALIYUN_TTS_TIMEOUT_SEC,
+) -> Dict[str, Any]:
+    defaults = DEFAULT_CONFIG["tts"]["aliyun"]
+    region = str(source.get("region", defaults["region"])).strip().lower()
+    if region not in ALIYUN_TTS_REGIONS:
+        region = defaults["region"]
+    fmt = str(source.get("format", defaults["format"])).strip().lower()
+    if fmt not in ALIYUN_TTS_FORMATS:
+        fmt = defaults["format"]
+    raw_lang = source.get("language_hints", defaults["language_hints"])
+    if isinstance(raw_lang, list):
+        lang_hint = str(raw_lang[0]).strip().lower() if raw_lang else ""
+    else:
+        lang_hint = str(raw_lang or "").strip().lower()
+    raw_timeout = source.get("timeout_sec", fallback_timeout)
+    model_name = str(source.get("model", defaults["model"])).strip() or ALIYUN_TTS_MODELS[0]
+    if "voice" in source:
+        raw_voice = str(source.get("voice") or "").strip()
+    else:
+        raw_voice = ""
+    if raw_voice:
+        voice_name = raw_voice
+    elif aliyun_model_has_no_system_voices(model_name):
+        # cosyvoice-v3.5-* 无系统预设音色，允许为空，防止强行回填不兼容的旧系统音色
+        voice_name = ""
+    else:
+        compat = get_aliyun_system_voice_ids(model_name)
+        voice_name = compat[0] if compat else ALIYUN_TTS_PRESET_VOICES[0]
+    return {
+        "region": region,
+        "workspace_id": str(source.get("workspace_id", defaults["workspace_id"])).strip(),
+        "custom_url": str(source.get("custom_url", defaults["custom_url"])).strip(),
+        "api_key": str(source.get("api_key", defaults["api_key"])).strip(),
+        "model": model_name,
+        "voice": voice_name,
+        "rate": clamp_aliyun_tts_rate(source.get("rate", defaults["rate"])),
+        "format": fmt,
+        "timeout_sec": clamp_aliyun_tts_timeout(raw_timeout, default=fallback_timeout),
+        "instruction_template": str(
+            source.get("instruction_template", defaults["instruction_template"])
+        ).strip(),
+        "language_hints": lang_hint,
+        "sample_rate": normalize_aliyun_sample_rate(source.get("sample_rate", defaults["sample_rate"])),
+        "enable_markdown_filter": bool(
+            source.get("enable_markdown_filter", defaults["enable_markdown_filter"])
+        ),
     }
 
 
@@ -357,6 +646,47 @@ class ConfigManager:
                 if oai.get(k) != active_t[k]:
                     oai[k] = copy.deepcopy(active_t[k])
 
+        # 3. 嘴巴 阿里云百炼 (Qwen-TTS) 渠道
+        ali = tts.setdefault("aliyun", copy.deepcopy(DEFAULT_CONFIG["tts"]["aliyun"]))
+        fallback_ali_timeout = clamp_aliyun_tts_timeout(
+            ali.get("timeout_sec", DEFAULT_ALIYUN_TTS_TIMEOUT_SEC)
+        )
+        ali["timeout_sec"] = fallback_ali_timeout
+        a_channels = ali.get("channels")
+        if not isinstance(a_channels, dict) or not a_channels:
+            ali["channels"] = {
+                DEFAULT_CHANNEL_NAME: _extract_aliyun_tts_channel(
+                    ali, fallback_timeout=fallback_ali_timeout
+                )
+            }
+            ali["active_channel"] = DEFAULT_CHANNEL_NAME
+            changed = True
+        else:
+            normalized_a: Dict[str, Dict[str, Any]] = {}
+            for cname, cdata in a_channels.items():
+                name = str(cname).strip()
+                if not name or not isinstance(cdata, dict):
+                    changed = True
+                    continue
+                normalized_a[name] = _extract_aliyun_tts_channel(
+                    cdata, fallback_timeout=fallback_ali_timeout
+                )
+            if not normalized_a:
+                normalized_a = {
+                    DEFAULT_CHANNEL_NAME: _extract_aliyun_tts_channel(
+                        ali, fallback_timeout=fallback_ali_timeout
+                    )
+                }
+                changed = True
+            ali["channels"] = normalized_a
+            if ali.get("active_channel") not in normalized_a:
+                ali["active_channel"] = next(iter(normalized_a.keys()))
+                changed = True
+            active_a = normalized_a[ali["active_channel"]]
+            for k in ALIYUN_TTS_CHANNEL_KEYS:
+                if ali.get(k) != active_a[k]:
+                    ali[k] = copy.deepcopy(active_a[k])
+
         return changed
 
     def save(self) -> None:
@@ -384,13 +714,23 @@ class ConfigManager:
             for k, v in values.items():
                 if (
                     section == "tts"
-                    and k in ("openai", "windows")
+                    and k in ("openai", "windows", "aliyun")
                     and isinstance(v, dict)
                     and isinstance(self._data["tts"].get(k), dict)
                 ):
                     merged = copy.deepcopy(v)
-                    if k == "openai" and "timeout_sec" in merged:
-                        merged["timeout_sec"] = clamp_oai_tts_timeout(merged["timeout_sec"])
+                    if k == "openai":
+                        if "timeout_sec" in merged:
+                            merged["timeout_sec"] = clamp_oai_tts_timeout(merged["timeout_sec"])
+                        if "emotion_mode" in merged:
+                            merged["emotion_mode"] = normalize_oai_emotion_mode(merged["emotion_mode"])
+                    elif k == "aliyun":
+                        if "timeout_sec" in merged:
+                            merged["timeout_sec"] = clamp_aliyun_tts_timeout(merged["timeout_sec"])
+                        if "rate" in merged:
+                            merged["rate"] = clamp_aliyun_tts_rate(merged["rate"])
+                        if "sample_rate" in merged:
+                            merged["sample_rate"] = normalize_aliyun_sample_rate(merged["sample_rate"])
                     self._data["tts"][k].update(merged)
                 elif section == "pet" and k == "scale_percent":
                     self._data[section][k] = clamp_pet_scale(v)
@@ -565,6 +905,91 @@ class ConfigManager:
             oai["channels"] = reordered
             if oai.get("active_channel") == old_clean:
                 oai["active_channel"] = new_clean
+            if save:
+                self.save()
+            return True
+
+    # ---------------------- 嘴巴 阿里云百炼 (Qwen-TTS) 渠道管理 ----------------------
+
+    def get_aliyun_tts_channels(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            ali = self._data.get("tts", {}).get("aliyun", {})
+            return copy.deepcopy(ali.get("channels", {}))
+
+    def get_active_aliyun_tts_channel_name(self) -> str:
+        with self._lock:
+            ali = self._data.get("tts", {}).get("aliyun", {})
+            return str(ali.get("active_channel", DEFAULT_CHANNEL_NAME))
+
+    def set_active_aliyun_tts_channel(self, name: str, save: bool = True) -> Dict[str, Any] | None:
+        with self._lock:
+            ali = self._data.setdefault("tts", {}).setdefault("aliyun", {})
+            channels = ali.get("channels", {})
+            if name not in channels:
+                return None
+            ch = _extract_aliyun_tts_channel(channels[name])
+            ali["active_channel"] = name
+            for k in ALIYUN_TTS_CHANNEL_KEYS:
+                ali[k] = copy.deepcopy(ch[k])
+            if save:
+                self.save()
+            return copy.deepcopy(ch)
+
+    def save_aliyun_tts_channel(
+        self,
+        name: str,
+        payload: Dict[str, Any],
+        set_active: bool = True,
+        save: bool = True,
+    ) -> Dict[str, Any]:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("渠道名称不能为空")
+        ch = _extract_aliyun_tts_channel(payload)
+        with self._lock:
+            ali = self._data.setdefault("tts", {}).setdefault("aliyun", {})
+            ali.setdefault("channels", {})[clean_name] = copy.deepcopy(ch)
+            if set_active:
+                ali["active_channel"] = clean_name
+                for k in ALIYUN_TTS_CHANNEL_KEYS:
+                    ali[k] = copy.deepcopy(ch[k])
+            if save:
+                self.save()
+            return copy.deepcopy(ch)
+
+    def delete_aliyun_tts_channel(self, name: str, save: bool = True) -> bool:
+        with self._lock:
+            ali = self._data.setdefault("tts", {}).setdefault("aliyun", {})
+            channels = ali.get("channels", {})
+            if name not in channels or len(channels) <= 1:
+                return False
+            del channels[name]
+            if ali.get("active_channel") == name:
+                next_name = next(iter(channels.keys()))
+                ali["active_channel"] = next_name
+                active_ch = _extract_aliyun_tts_channel(channels[next_name])
+                for k in ALIYUN_TTS_CHANNEL_KEYS:
+                    ali[k] = copy.deepcopy(active_ch[k])
+            if save:
+                self.save()
+            return True
+
+    def rename_aliyun_tts_channel(self, old_name: str, new_name: str, save: bool = True) -> bool:
+        old_clean = old_name.strip()
+        new_clean = new_name.strip()
+        if not old_clean or not new_clean or old_clean == new_clean:
+            return False
+        with self._lock:
+            ali = self._data.setdefault("tts", {}).setdefault("aliyun", {})
+            channels = ali.get("channels", {})
+            if old_clean not in channels or new_clean in channels:
+                return False
+            reordered: Dict[str, Dict[str, Any]] = {}
+            for k, v in channels.items():
+                reordered[new_clean if k == old_clean else k] = v
+            ali["channels"] = reordered
+            if ali.get("active_channel") == old_clean:
+                ali["active_channel"] = new_clean
             if save:
                 self.save()
             return True

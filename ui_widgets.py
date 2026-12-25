@@ -288,52 +288,158 @@ class SectionCard(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("SectionCard")
+        self._has_header_widgets = False
 
         self._root = QVBoxLayout(self)
         self._root.setContentsMargins(18, 16, 18, 16)
         self._root.setSpacing(12)
 
-        self.header_row = QHBoxLayout()
+        # 始终将 header 容器纳入根布局，避免先以空标题构造、后调用 set_title() 时标签脱离布局堆叠在 (0, 0)
+        self._header_widget = QWidget(self)
+        self._header_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self.header_row = QHBoxLayout(self._header_widget)
         self.header_row.setContentsMargins(0, 0, 0, 0)
-        self.header_row.setSpacing(8)
+        self.header_row.setSpacing(10)
 
         title_col = QVBoxLayout()
         title_col.setContentsMargins(0, 0, 0, 0)
         title_col.setSpacing(2)
 
-        self.lbl_title = QLabel(title, self)
+        self.lbl_title = QLabel(title, self._header_widget)
         self.lbl_title.setObjectName("CardTitle")
+        self.lbl_title.setWordWrap(True)
+        self.lbl_title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         title_col.addWidget(self.lbl_title)
         if not title:
             self.lbl_title.hide()
 
-        self.lbl_subtitle = QLabel(subtitle, self)
+        self.lbl_subtitle = QLabel(subtitle, self._header_widget)
         self.lbl_subtitle.setObjectName("CardSubtitle")
         self.lbl_subtitle.setWordWrap(True)
+        self.lbl_subtitle.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         title_col.addWidget(self.lbl_subtitle)
         if not subtitle:
             self.lbl_subtitle.hide()
 
         self.header_row.addLayout(title_col, 1)
-
-        if title or subtitle:
-            self._root.addLayout(self.header_row)
+        self._root.addWidget(self._header_widget)
 
         self.body_layout = QVBoxLayout()
         self.body_layout.setContentsMargins(0, 0, 0, 0)
         self.body_layout.setSpacing(10)
         self._root.addLayout(self.body_layout)
 
+        self._sync_header_visibility()
+
+    def _sync_header_visibility(self) -> None:
+        has_content = bool(
+            self.lbl_title.text()
+            or self.lbl_subtitle.text()
+            or self._has_header_widgets
+        )
+        self._header_widget.setVisible(has_content)
+
     def add_header_widget(self, widget: QWidget) -> None:
-        self.header_row.addWidget(widget)
+        self._has_header_widgets = True
+        self.header_row.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._sync_header_visibility()
 
     def set_title(self, title: str) -> None:
         self.lbl_title.setText(title)
         self.lbl_title.setVisible(bool(title))
+        self._sync_header_visibility()
 
     def set_subtitle(self, subtitle: str) -> None:
         self.lbl_subtitle.setText(subtitle)
         self.lbl_subtitle.setVisible(bool(subtitle))
+        self._sync_header_visibility()
+
+
+class AutoHeightStackedWidget(QWidget):
+    """基于 QVBoxLayout + setVisible 的自适应高度切页容器。
+
+    原生 QStackedWidget 的 QStackedLayout::totalHeightForWidth() 会遍历所有隐藏页取最大值，
+    导致短页面（如 Windows 系统语音）及折叠卡片被高页面拉长。本容器只显示当前页，
+    隐藏页完全不参与 sizeHint / minimumSizeHint / heightForWidth 计算。
+    """
+
+    currentChanged = Signal(int)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._widgets: List[QWidget] = []
+        self._current_index: int = -1
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+
+    def addWidget(self, widget: QWidget) -> int:  # noqa: N802
+        idx = len(self._widgets)
+        self._widgets.append(widget)
+        widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self._layout.addWidget(widget)
+        if self._current_index == -1:
+            self._current_index = 0
+            widget.setVisible(True)
+        else:
+            widget.setVisible(False)
+        self.sync_height()
+        return idx
+
+    def count(self) -> int:
+        return len(self._widgets)
+
+    def currentIndex(self) -> int:  # noqa: N802
+        return self._current_index
+
+    def currentWidget(self) -> Optional[QWidget]:  # noqa: N802
+        if 0 <= self._current_index < len(self._widgets):
+            return self._widgets[self._current_index]
+        return None
+
+    def widget(self, index: int) -> Optional[QWidget]:
+        if 0 <= index < len(self._widgets):
+            return self._widgets[index]
+        return None
+
+    def sync_height(self) -> None:
+        cur_w = self.currentWidget()
+        if cur_w is not None and cur_w.layout() is not None:
+            cur_w.layout().invalidate()
+            cur_w.layout().activate()
+        self._layout.invalidate()
+        self._layout.activate()
+        self.updateGeometry()
+        ancestor = self.parentWidget()
+        depth = 0
+        while ancestor is not None and depth < 6:
+            if ancestor.layout() is not None:
+                ancestor.layout().invalidate()
+                ancestor.layout().activate()
+            ancestor.updateGeometry()
+            ancestor = ancestor.parentWidget()
+            depth += 1
+
+    def setCurrentIndex(self, index: int) -> None:  # noqa: N802
+        if index < 0 or index >= len(self._widgets):
+            return
+        changed = index != self._current_index
+        self._current_index = index
+        for i, w in enumerate(self._widgets):
+            is_cur = i == index
+            w.setSizePolicy(
+                QSizePolicy.Policy.Expanding,
+                QSizePolicy.Policy.Maximum if is_cur else QSizePolicy.Policy.Ignored,
+            )
+            w.setVisible(is_cur)
+        self.sync_height()
+        if changed:
+            self.currentChanged.emit(index)
+
+    def setCurrentWidget(self, widget: QWidget) -> None:  # noqa: N802
+        if widget in self._widgets:
+            self.setCurrentIndex(self._widgets.index(widget))
 
 
 class CollapsibleCard(QFrame):
@@ -350,36 +456,48 @@ class CollapsibleCard(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("CollapsibleCard")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self._title = title
         self._expanded = bool(expanded)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 13, 18, 13)
-        root.setSpacing(10)
+        root.setContentsMargins(18, 10, 18, 10)
+        root.setSpacing(8)
 
-        header = QHBoxLayout()
+        # 锁定顶部标题栏紧凑高度，防止折叠态卡片或摘要徽标被外部布局垂直拉高
+        self._header_widget = QWidget(self)
+        self._header_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._header_widget.setFixedHeight(32)
+
+        header = QHBoxLayout(self._header_widget)
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(10)
 
-        self.toggle_btn = QPushButton(self)
+        self.toggle_btn = QPushButton(self._header_widget)
         self.toggle_btn.setObjectName("CollapseHeaderBtn")
         self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.toggle_btn.setCheckable(True)
         self.toggle_btn.setChecked(self._expanded)
+        self.toggle_btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.toggle_btn.setFixedHeight(28)
         self.toggle_btn.toggled.connect(self._on_toggled)
-        header.addWidget(self.toggle_btn)
+        header.addWidget(self.toggle_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         header.addStretch(1)
 
-        self.lbl_summary = QLabel(summary, self)
+        self.lbl_summary = QLabel(summary, self._header_widget)
         self.lbl_summary.setObjectName("CollapseSummary")
-        header.addWidget(self.lbl_summary)
+        self.lbl_summary.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.lbl_summary.setFixedHeight(24)
+        self.lbl_summary.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        header.addWidget(self.lbl_summary, 0, Qt.AlignmentFlag.AlignVCenter)
         if not summary:
             self.lbl_summary.hide()
         self.header_layout = header
-        root.addLayout(header)
+        root.addWidget(self._header_widget)
 
         self.content_widget = QWidget(self)
+        self.content_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.body_layout = QVBoxLayout(self.content_widget)
         self.body_layout.setContentsMargins(0, 4, 0, 2)
         self.body_layout.setSpacing(10)
@@ -393,10 +511,26 @@ class CollapsibleCard(QFrame):
         arrow = "▼" if self._expanded else "▶"
         self.toggle_btn.setText(f"{arrow}  {self._title}")
 
+    def _notify_geometry_changed(self) -> None:
+        self.updateGeometry()
+        ancestor = self.parentWidget()
+        depth = 0
+        while ancestor is not None and depth < 6:
+            if isinstance(ancestor, AutoHeightStackedWidget):
+                ancestor.sync_height()
+                break
+            if ancestor.layout() is not None:
+                ancestor.layout().invalidate()
+                ancestor.layout().activate()
+            ancestor.updateGeometry()
+            ancestor = ancestor.parentWidget()
+            depth += 1
+
     def _on_toggled(self, checked: bool) -> None:
         self._expanded = bool(checked)
         self.content_widget.setVisible(self._expanded)
         self._refresh_header_text()
+        self._notify_geometry_changed()
         self.toggled.emit(self._expanded)
 
     def set_title(self, title: str) -> None:
@@ -408,7 +542,7 @@ class CollapsibleCard(QFrame):
         self.lbl_summary.setVisible(bool(text))
 
     def add_header_widget(self, widget: QWidget) -> None:
-        self.header_layout.addWidget(widget)
+        self.header_layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def set_expanded(self, expanded: bool) -> None:
         self.toggle_btn.setChecked(bool(expanded))

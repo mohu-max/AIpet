@@ -225,7 +225,7 @@ QPushButton[navItem="true"] {{
     border: none;
     border-left: 3px solid transparent;
     border-radius: 8px;
-    padding: 9px 12px;
+    padding: 7px 12px;
     color: {p['text_secondary']};
     font-size: 13px;
     font-weight: 600;
@@ -303,7 +303,7 @@ QLabel#CollapseSummary {{
     background-color: {p['bg_sub']};
     border: 1px solid {p['border']};
     border-radius: 6px;
-    padding: 3px 8px;
+    padding: 1px 9px;
     color: {p['text_muted']};
     font-size: 11px;
     font-weight: 600;
@@ -536,6 +536,12 @@ QPushButton[variant="ghost"] {{
 QPushButton[variant="ghost"]:hover {{
     background-color: {p['bg_hover']};
     color: {p['text_primary']};
+}}
+
+QPushButton[compactFooter="true"] {{
+    padding: 4px 6px;
+    min-height: 22px;
+    font-size: 12px;
 }}
 
 /* 分段选择器按钮 */
@@ -850,7 +856,114 @@ QDialog, QMessageBox, QInputDialog {{
     color: {p['text_primary']};
 }}
 
+QDialog#VoiceManagerDialog {{
+    background-color: {p['bg_window']};
+    color: {p['text_primary']};
+}}
+
 QDialog QLabel, QMessageBox QLabel, QInputDialog QLabel {{
     color: {p['text_primary']};
+}}
+
+QDialog QLabel#PageSubtitle,
+QDialog QLabel#CardSubtitle,
+QDialog QLabel#HintLabel {{
+    color: {p['text_muted']};
+}}
+
+QDialog QLabel#FieldLabel {{
+    color: {p['text_secondary']};
+}}
+
+QDialog QLabel#WarnHintLabel {{
+    color: {p['warn_text']};
+}}
+
+QDialog QLabel#OkHintLabel {{
+    color: {p['success_text']};
+}}
+
+QFrame#VoiceInfoBanner {{
+    background-color: {p['accent_soft']};
+    border: 1px solid {p['accent_border']};
+    border-radius: 10px;
+}}
+
+QLabel#VoiceInfoLabel {{
+    color: {p['accent_text']};
+    font-size: 12px;
+    font-family: "Cascadia Code", "Consolas", "Microsoft YaHei UI", monospace;
+}}
+
+QTableWidget#VoiceTable {{
+    background-color: {p['bg_input']};
+    alternate-background-color: {p['bg_sub']};
+    color: {p['text_primary']};
+    border: 1px solid {p['border']};
+    border-radius: 8px;
+    gridline-color: {p['border_subtle']};
+    selection-background-color: {p['accent_soft']};
+    selection-color: {p['text_primary']};
+    outline: none;
+}}
+
+QTableWidget#VoiceTable::item {{
+    padding: 4px 8px;
+    border-bottom: 1px solid {p['border_subtle']};
+}}
+
+QTableWidget#VoiceTable QHeaderView::section {{
+    background-color: {p['bg_sub']};
+    color: {p['text_secondary']};
+    font-size: 12px;
+    font-weight: 600;
+    padding: 7px 10px;
+    border: none;
+    border-bottom: 1px solid {p['border']};
+    border-right: 1px solid {p['border_subtle']};
+}}
+
+QTableWidget#VoiceTable QHeaderView::section:last {{
+    border-right: none;
+}}
+
+QPushButton[compact="true"] {{
+    padding: 4px 10px;
+    min-height: 24px;
+    font-size: 12px;
+    border-radius: 6px;
+}}
+
+QTabWidget#VoiceTabWidget::pane {{
+    background-color: {p['bg_card']};
+    border: 1px solid {p['border']};
+    border-radius: 10px;
+    top: -1px;
+    padding: 8px;
+}}
+
+QTabWidget#VoiceTabWidget QTabBar::tab {{
+    background-color: {p['bg_sub']};
+    color: {p['text_secondary']};
+    border: 1px solid {p['border']};
+    border-bottom: none;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    padding: 7px 16px;
+    margin-right: 4px;
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+QTabWidget#VoiceTabWidget QTabBar::tab:hover {{
+    background-color: {p['bg_hover']};
+    color: {p['text_primary']};
+}}
+
+QTabWidget#VoiceTabWidget QTabBar::tab:selected {{
+    background-color: {p['bg_card']};
+    color: {p['accent_text']};
+    border-color: {p['border']};
+    font-weight: 600;
 }}
 """

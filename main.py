@@ -35,7 +35,7 @@ _ensure_stdio_streams()
 _init_local_no_proxy()
 
 from PySide6.QtCore import QObject, QRectF, Qt, QThread, QTimer, Signal  # noqa: E402
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap  # noqa: E402
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon  # noqa: E402
 
 from audio_player import AudioPlayer  # noqa: E402
@@ -54,9 +54,9 @@ from i18n import LANG_ZH, set_language, t  # noqa: E402
 from memory_store import MemoryStore  # noqa: E402
 from pet_window import PetWindow  # noqa: E402
 from screen_watcher import CaptureResult, ScreenWatcher  # noqa: E402
-from tts_client import TTSRouter, cleanup_tts_file  # noqa: E402
+from tts_client import TTSRouter, cleanup_tts_file, ensure_local_no_proxy  # noqa: E402
 from update_checker import UpdateCheckResult, check_for_updates  # noqa: E402
-from url_utils import fetch_openai_models  # noqa: E402
+from url_utils import fetch_openai_models, list_aliyun_custom_voices  # noqa: E402
 from usage_tracker import TokenUsage, UsageTracker  # noqa: E402
 from win_native_menu import install_native_edit_context_menu  # noqa: E402
 
@@ -106,27 +106,81 @@ def create_app_icon() -> QIcon:
             if not ico.isNull():
                 return ico
 
-    size = 64
+    size = 128
     pm = QPixmap(size, size)
     pm.fill(Qt.GlobalColor.transparent)
 
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-    p.setPen(QPen(QColor(238, 242, 255), 3))
-    p.setBrush(QColor(79, 70, 229))
-    p.drawRoundedRect(QRectF(4, 4, 56, 56), 16, 16)
+    clip = QPainterPath()
+    radius = size * 0.225
+    clip.addRoundedRect(QRectF(0.0, 0.0, float(size), float(size)), radius, radius)
+    p.setClipPath(clip)
 
+    # 与安卓版 ic_launcher_background / ic_launcher_foreground 完全同款矢量
+    crop_inset = 14.0
+    scale = size / (108.0 - 2.0 * crop_inset)
+    p.scale(scale, scale)
+    p.translate(-crop_inset, -crop_inset)
+
+    p.fillRect(QRectF(0.0, 0.0, 108.0, 108.0), QColor("#4F46E5"))
+
+    wave = QPainterPath()
+    wave.moveTo(0.0, 62.0)
+    wave.cubicTo(36.0, 42.0, 72.0, 82.0, 108.0, 52.0)
+    wave.lineTo(108.0, 108.0)
+    wave.lineTo(0.0, 108.0)
+    wave.closeSubpath()
+    wave_color = QColor("#3B82F6")
+    wave_color.setAlphaF(0.45)
     p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(QColor(255, 255, 255))
-    p.drawRoundedRect(QRectF(15, 16, 34, 34), 16, 16)
+    p.fillPath(wave, wave_color)
 
-    p.setBrush(QColor(49, 46, 129))
-    p.drawEllipse(QRectF(22, 28, 6, 7))
-    p.drawEllipse(QRectF(36, 28, 6, 7))
+    white = QColor("#FFFFFF")
+    ear_l = QPainterPath()
+    ear_l.moveTo(31.0, 42.0)
+    ear_l.lineTo(37.0, 25.0)
+    ear_l.lineTo(47.0, 36.0)
+    ear_l.closeSubpath()
+    p.fillPath(ear_l, white)
 
-    p.setBrush(QColor(165, 180, 252))
-    p.drawEllipse(QRectF(28, 9, 8, 8))
+    ear_r = QPainterPath()
+    ear_r.moveTo(77.0, 42.0)
+    ear_r.lineTo(71.0, 25.0)
+    ear_r.lineTo(61.0, 36.0)
+    ear_r.closeSubpath()
+    p.fillPath(ear_r, white)
+
+    head = QPainterPath()
+    head.moveTo(54.0, 32.0)
+    head.cubicTo(72.0, 32.0, 82.0, 42.0, 82.0, 56.0)
+    head.cubicTo(82.0, 70.0, 70.0, 80.0, 54.0, 80.0)
+    head.cubicTo(38.0, 80.0, 26.0, 70.0, 26.0, 56.0)
+    head.cubicTo(26.0, 42.0, 36.0, 32.0, 54.0, 32.0)
+    head.closeSubpath()
+    p.fillPath(head, white)
+
+    visor = QPainterPath()
+    visor.moveTo(54.0, 40.0)
+    visor.cubicTo(66.0, 40.0, 73.0, 46.0, 73.0, 56.0)
+    visor.cubicTo(73.0, 66.0, 66.0, 72.0, 54.0, 72.0)
+    visor.cubicTo(42.0, 72.0, 35.0, 66.0, 35.0, 56.0)
+    visor.cubicTo(35.0, 46.0, 42.0, 40.0, 54.0, 40.0)
+    visor.closeSubpath()
+    p.fillPath(visor, QColor("#EEF2FF"))
+
+    indigo = QColor("#4F46E5")
+    p.setBrush(indigo)
+    p.drawEllipse(QRectF(41.0, 51.0, 8.0, 8.0))
+    p.drawEllipse(QRectF(59.0, 51.0, 8.0, 8.0))
+
+    smile = QPainterPath()
+    smile.moveTo(49.0, 62.0)
+    smile.quadTo(54.0, 67.0, 59.0, 62.0)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.setPen(QPen(indigo, 2.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    p.drawPath(smile)
 
     p.end()
     return QIcon(pm)
@@ -597,15 +651,16 @@ class FetchModelsWorker(QThread):
 
 
 class FetchVoicesWorker(QThread):
-    """后台多路径探测 OpenAI 兼容 TTS 音色列表（支持自动兜底 OpenAI 标准音色）。"""
+    """后台探测 OpenAI 兼容 TTS 音色列表（支持硅基流动云端参考音色+预设及标准 OpenAI 兜底）。"""
 
-    # (voices, source_url, cache_key, used_fallback, note_or_error, ok)
-    voices_ready = Signal(list, str, str, bool, str, bool)
+    # (voices, source_url, cache_key, used_fallback, note_or_error, ok, warning_code, cloud_count, preset_count, voice_labels)
+    voices_ready = Signal(list, str, str, bool, str, bool, str, int, int, dict)
 
-    def __init__(self, base_url: str, api_key: str, tts_router: TTSRouter) -> None:
+    def __init__(self, base_url: str, api_key: str, model: str, tts_router: TTSRouter) -> None:
         super().__init__()
         self.base_url = base_url
         self.api_key = api_key
+        self.model = model
         self.tts_router = tts_router
 
     def run(self) -> None:
@@ -614,6 +669,7 @@ class FetchVoicesWorker(QThread):
                 base_url=self.base_url,
                 api_key=self.api_key,
                 timeout_sec=12.0,
+                model=self.model,
             )
             self.voices_ready.emit(
                 list(res.voices),
@@ -622,9 +678,48 @@ class FetchVoicesWorker(QThread):
                 bool(res.used_fallback),
                 res.note,
                 True,
+                res.warning_code,
+                int(res.cloud_count),
+                int(res.preset_count),
+                dict(res.voice_labels or {}),
             )
         except Exception as exc:
-            self.voices_ready.emit([], "", "", False, str(exc), False)
+            self.voices_ready.emit([], "", "", False, str(exc), False, "", 0, 0, {})
+
+
+class FetchAliyunVoicesWorker(QThread):
+    """后台拉取阿里云百炼账号下所有自定义（复刻 / 设计）音色列表。"""
+
+    voices_ready = Signal(list, str, str, bool)  # (items, endpoint, error_msg, ok)
+
+    def __init__(
+        self,
+        region: str,
+        workspace_id: str,
+        custom_url: str,
+        api_key: str,
+    ) -> None:
+        super().__init__()
+        self.region = region
+        self.workspace_id = workspace_id
+        self.custom_url = custom_url
+        self.api_key = api_key
+
+    def run(self) -> None:
+        try:
+            ensure_local_no_proxy()
+            items, endpoint = list_aliyun_custom_voices(
+                region=self.region,
+                workspace_id=self.workspace_id,
+                custom_url=self.custom_url,
+                api_key=self.api_key,
+                page_size=100,
+                page_index=0,
+                timeout_sec=15.0,
+            )
+            self.voices_ready.emit(list(items), endpoint, "", True)
+        except Exception as exc:
+            self.voices_ready.emit([], "", str(exc), False)
 
 
 class RefreshWindowsVoicesWorker(QThread):
@@ -760,6 +855,7 @@ class AppController(QObject):
             "tts": None,
         }
         self._fetch_voices_worker: Optional[FetchVoicesWorker] = None
+        self._fetch_aliyun_voices_worker: Optional[FetchAliyunVoicesWorker] = None
         self._refresh_win_voices_worker: Optional[RefreshWindowsVoicesWorker] = None
         self._update_worker: Optional[UpdateCheckWorker] = None
 
@@ -888,6 +984,7 @@ class AppController(QObject):
         self.panel.clear_memory_requested.connect(self.clear_memory)
         self.panel.fetch_models_requested.connect(self.run_fetch_models)
         self.panel.fetch_oai_voices_requested.connect(self.run_fetch_oai_voices)
+        self.panel.fetch_aliyun_voices_requested.connect(self.run_fetch_aliyun_voices)
         self.panel.refresh_win_voices_requested.connect(lambda: self.run_refresh_win_voices(silent=False))
         self.panel.reset_usage_requested.connect(self.reset_usage_stats)
         self.panel.test_tts_requested.connect(self.run_test_tts)
@@ -1409,10 +1506,10 @@ class AppController(QObject):
     def _clear_fetch_models_worker(self, key: str) -> None:
         self._fetch_models_workers[key] = None
 
-    def run_fetch_oai_voices(self, base_url: str, api_key: str) -> None:
+    def run_fetch_oai_voices(self, base_url: str, api_key: str, model: str = "") -> None:
         if self._fetch_voices_worker is not None and self._fetch_voices_worker.isRunning():
             return
-        worker = FetchVoicesWorker(base_url, api_key, self.tts_router)
+        worker = FetchVoicesWorker(base_url, api_key, model, self.tts_router)
         worker.voices_ready.connect(self.panel.show_fetched_oai_voices)
         worker.finished.connect(self._clear_fetch_voices_worker)
         self._fetch_voices_worker = worker
@@ -1420,6 +1517,27 @@ class AppController(QObject):
 
     def _clear_fetch_voices_worker(self) -> None:
         self._fetch_voices_worker = None
+
+    def run_fetch_aliyun_voices(
+        self,
+        region: str,
+        workspace_id: str,
+        custom_url: str,
+        api_key: str,
+    ) -> None:
+        if (
+            self._fetch_aliyun_voices_worker is not None
+            and self._fetch_aliyun_voices_worker.isRunning()
+        ):
+            return
+        worker = FetchAliyunVoicesWorker(region, workspace_id, custom_url, api_key)
+        worker.voices_ready.connect(self.panel.show_fetched_aliyun_voices)
+        worker.finished.connect(self._clear_fetch_aliyun_voices_worker)
+        self._fetch_aliyun_voices_worker = worker
+        worker.start()
+
+    def _clear_fetch_aliyun_voices_worker(self) -> None:
+        self._fetch_aliyun_voices_worker = None
 
     def run_refresh_win_voices(self, silent: bool = False) -> None:
         if self._refresh_win_voices_worker is not None and self._refresh_win_voices_worker.isRunning():
@@ -1575,6 +1693,7 @@ class AppController(QObject):
             self._fetch_models_workers.get("chat"),
             self._fetch_models_workers.get("tts"),
             self._fetch_voices_worker,
+            self._fetch_aliyun_voices_worker,
             self._refresh_win_voices_worker,
             self._update_worker,
         ):

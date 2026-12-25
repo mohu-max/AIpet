@@ -14,6 +14,7 @@ from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QDesktopServices,
+    QIcon,
     QKeySequence,
     QMovie,
     QPixmap,
@@ -48,24 +49,48 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from aliyun_voice_dialog import AliyunVoiceDialog
 from config import (
+    ALIYUN_TTS_FORMATS,
+    ALIYUN_TTS_LANGUAGE_HINTS,
+    ALIYUN_TTS_MODELS,
+    ALIYUN_TTS_PRESET_VOICES,
+    ALIYUN_TTS_RATE_MAX,
+    ALIYUN_TTS_RATE_MIN,
+    ALIYUN_TTS_REGION_BEIJING,
+    ALIYUN_TTS_REGION_CUSTOM,
+    ALIYUN_TTS_REGION_FRANKFURT,
+    ALIYUN_TTS_REGION_SINGAPORE,
+    ALIYUN_TTS_SAMPLE_RATES,
+    ALIYUN_TTS_TIMEOUT_MAX,
+    ALIYUN_TTS_TIMEOUT_MIN,
     APP_NAME,
     APP_VERSION,
     ASSETS_DIR,
+    BUNDLE_DIR,
     ConfigManager,
+    DEFAULT_ALIYUN_TTS_TIMEOUT_SEC,
     DEFAULT_CHANNEL_NAME,
     DEFAULT_FORMAT_PROMPT,
     DEFAULT_OAI_TTS_TIMEOUT_SEC,
     DEFAULT_PRESET_PROMPT,
+    OAI_TTS_EMOTION_MODE_INSTRUCTIONS,
+    OAI_TTS_EMOTION_MODE_PREFIX,
     OAI_TTS_TIMEOUT_MAX,
     OAI_TTS_TIMEOUT_MIN,
     PET_SCALE_MAX,
     PET_SCALE_MIN,
     REASONING_EFFORT_OPTIONS,
     SKINS_DIR,
+    TTS_ENGINE_ALIYUN,
     TTS_ENGINE_OPENAI,
     TTS_ENGINE_OPTIONS,
     TTS_ENGINE_WINDOWS,
+    aliyun_model_has_no_system_voices,
+    get_aliyun_system_voice_ids,
+    get_aliyun_system_voices,
+    is_aliyun_voice_incompatible_system_voice,
+    normalize_oai_emotion_mode,
 )
 from i18n import LANG_EN, LANG_ZH, TRANSLATIONS, get_language, normalize_language, set_language, t
 from pet_window import (
@@ -76,6 +101,7 @@ from pet_window import (
     list_skin_files,
     render_builtin_mascot_pixmap,
 )
+from siliconflow_voice_dialog import SiliconFlowVoiceDialog
 from ui_theme import (
     THEME_DARK,
     THEME_LIGHT,
@@ -85,6 +111,7 @@ from ui_theme import (
     normalize_theme_name,
 )
 from ui_widgets import (
+    AutoHeightStackedWidget,
     CollapsibleCard,
     FlowContainer,
     KpiCard,
@@ -96,8 +123,15 @@ from ui_widgets import (
 )
 from update_checker import UpdateCheckResult
 from url_utils import (
+    AliyunCustomVoiceItem,
+    SILICONFLOW_DEFAULT_TTS_MODEL,
+    SILICONFLOW_PRESET_VOICE_NAMES,
+    build_aliyun_customization_endpoint,
+    build_siliconflow_preset_voices,
+    format_aliyun_endpoint_preview,
     format_endpoint_preview,
     get_openai_voices_cache_key,
+    is_siliconflow_url,
     normalize_openai_url,
 )
 
@@ -167,7 +201,8 @@ class ControlPanel(QMainWindow):
     test_vision_requested = Signal()
     clear_memory_requested = Signal()
     fetch_models_requested = Signal(str, str, str)  # (kind: "chat"|"tts", base_url, api_key)
-    fetch_oai_voices_requested = Signal(str, str)   # (base_url, api_key)
+    fetch_oai_voices_requested = Signal(str, str, str)   # (base_url, api_key, model)
+    fetch_aliyun_voices_requested = Signal(str, str, str, str)  # (region, workspace_id, custom_url, api_key)
     refresh_win_voices_requested = Signal()
     reset_usage_requested = Signal()
     test_tts_requested = Signal(str, str)           # (text, emotion)
@@ -204,6 +239,10 @@ class ControlPanel(QMainWindow):
         # 内存级模型/音色缓存与结构化日志缓冲（不写入 config.json，防止配置文件膨胀）
         self._models_cache: Dict[Tuple[str, str], List[str]] = {}
         self._oai_voices_cache: Dict[str, List[str]] = {}
+        self._oai_voice_labels: Dict[str, str] = {}
+        self._last_oai_tts_model: str = ""
+        self._ali_custom_voices_cache: Dict[str, List[AliyunCustomVoiceItem]] = {}
+        self._last_ali_tts_model: str = ""
         self._log_entries: Deque[Tuple[str, str, str]] = deque(maxlen=2000)
         self._log_filter_mode: str = "all"  # "all" | "warn_error"
 
@@ -248,6 +287,10 @@ class ControlPanel(QMainWindow):
         # 兼容 main.py 的 self.panel.tabs.setCurrentIndex(...)
         self.tabs = _TabsCompatProxy(self)
 
+        self._app_icon = self._load_app_icon()
+        if not self._app_icon.isNull():
+            self.setWindowIcon(self._app_icon)
+
         self.setWindowTitle(t("window.title", app_name=APP_NAME))
         self.resize(1040, 740)
         self.setMinimumSize(860, 600)
@@ -265,6 +308,18 @@ class ControlPanel(QMainWindow):
         self.switch_page(0)
 
     # ---------------------- 控件构造辅助 ----------------------
+
+    @staticmethod
+    def _load_app_icon() -> QIcon:
+        for candidate in (
+            ASSETS_DIR / "app_icon.ico",
+            BUNDLE_DIR / "assets" / "app_icon.ico",
+        ):
+            if candidate.is_file():
+                ico = QIcon(str(candidate))
+                if not ico.isNull():
+                    return ico
+        return QIcon()
 
     def _register_toggle(self, checked: bool = False) -> ToggleSwitch:
         sw = ToggleSwitch(checked=checked)
@@ -430,27 +485,45 @@ class ControlPanel(QMainWindow):
         sidebar.setFixedWidth(208)
 
         lay = QVBoxLayout(sidebar)
-        lay.setContentsMargins(14, 18, 14, 14)
-        lay.setSpacing(12)
+        lay.setContentsMargins(14, 14, 14, 16)
+        lay.setSpacing(10)
 
-        # 1. 顶部品牌与状态绿点
+        # 1. 顶部品牌（与安卓版/exe 同款圆角靛蓝图标）与状态绿点
+        brand_row = QHBoxLayout()
+        brand_row.setContentsMargins(2, 0, 2, 0)
+        brand_row.setSpacing(9)
+
+        self.lbl_brand_icon = QLabel()
+        self.lbl_brand_icon.setFixedSize(30, 30)
+        self.lbl_brand_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if not self._app_icon.isNull():
+            brand_pm = self._app_icon.pixmap(QSize(60, 60)).scaled(
+                30,
+                30,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.lbl_brand_icon.setPixmap(brand_pm)
+        brand_row.addWidget(self.lbl_brand_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
         brand_col = QVBoxLayout()
-        brand_col.setContentsMargins(4, 0, 4, 0)
-        brand_col.setSpacing(2)
+        brand_col.setContentsMargins(0, 0, 0, 0)
+        brand_col.setSpacing(1)
 
-        lbl_brand = QLabel(f"✨ {APP_NAME}")
+        lbl_brand = QLabel(APP_NAME)
         lbl_brand.setObjectName("BrandTitle")
         brand_col.addWidget(lbl_brand)
 
         self.lbl_brand_sub = QLabel(t("sidebar.brand_sub"))
         self.lbl_brand_sub.setObjectName("BrandSub")
         brand_col.addWidget(self.lbl_brand_sub)
-        lay.addLayout(brand_col)
+        brand_row.addLayout(brand_col, 1)
+        lay.addLayout(brand_row)
 
         status_pill = QFrame()
         status_pill.setObjectName("StatusPill")
         sp_row = QHBoxLayout(status_pill)
-        sp_row.setContentsMargins(10, 7, 10, 7)
+        sp_row.setContentsMargins(10, 6, 10, 6)
         sp_row.setSpacing(7)
 
         self.lbl_status_dot = QLabel()
@@ -465,8 +538,8 @@ class ControlPanel(QMainWindow):
 
         # 2. 中部 5 个圆角导航按钮
         nav_col = QVBoxLayout()
-        nav_col.setContentsMargins(0, 4, 0, 0)
-        nav_col.setSpacing(4)
+        nav_col.setContentsMargins(0, 2, 0, 0)
+        nav_col.setSpacing(3)
 
         self._nav_buttons.clear()
         for idx, (nav_key, _, _) in enumerate(_NAV_KEYS):
@@ -485,8 +558,8 @@ class ControlPanel(QMainWindow):
         quick_box = QFrame()
         quick_box.setObjectName("SidebarQuickBox")
         q_lay = QVBoxLayout(quick_box)
-        q_lay.setContentsMargins(11, 11, 11, 11)
-        q_lay.setSpacing(9)
+        q_lay.setContentsMargins(10, 10, 10, 10)
+        q_lay.setSpacing(7)
 
         watch_row = QHBoxLayout()
         watch_row.setContentsMargins(2, 0, 0, 0)
@@ -518,16 +591,20 @@ class ControlPanel(QMainWindow):
 
         lay.addWidget(quick_box)
 
-        # 4. 最底端主题切换 + 中/EN 语言切换同行紧凑双按钮
+        # 4. 最底端主题切换 + 中/EN 语言切换同行紧凑双按钮（预留充足底边距防裁切）
         bottom_row = QHBoxLayout()
-        bottom_row.setContentsMargins(0, 0, 0, 0)
+        bottom_row.setContentsMargins(0, 2, 0, 0)
         bottom_row.setSpacing(6)
 
         self.btn_theme_toggle = _set_btn_variant(QPushButton(t("sidebar.theme_dark")), "ghost")
+        self.btn_theme_toggle.setProperty("compactFooter", "true")
+        self.btn_theme_toggle.setFixedHeight(32)
         self.btn_theme_toggle.clicked.connect(self._on_toggle_theme)
         bottom_row.addWidget(self.btn_theme_toggle, 1)
 
         self.btn_lang_toggle = _set_btn_variant(QPushButton(t("sidebar.lang_btn")), "ghost")
+        self.btn_lang_toggle.setProperty("compactFooter", "true")
+        self.btn_lang_toggle.setFixedHeight(32)
         self.btn_lang_toggle.setToolTip(t("sidebar.lang_tip"))
         self.btn_lang_toggle.clicked.connect(self._on_toggle_language)
         bottom_row.addWidget(self.btn_lang_toggle, 1)
@@ -985,12 +1062,14 @@ class ControlPanel(QMainWindow):
         layout = QVBoxLayout(container)
         layout.setContentsMargins(24, 20, 24, 24)
         layout.setSpacing(14)
+        layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         header, _ = self._build_page_header(t(_NAV_KEYS[2][1]), t(_NAV_KEYS[2][2]))
         layout.addWidget(header)
 
         # 卡片 1：全局语音与引擎切换
         self.card_tts_common = SectionCard(t("tts.common_title"), t("tts.common_sub"))
+        self.card_tts_common.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
 
         sw_wrap = QWidget()
         sw_lay = QHBoxLayout(sw_wrap)
@@ -1068,10 +1147,11 @@ class ControlPanel(QMainWindow):
         self.card_tts_common.body_layout.addLayout(c_grid)
         layout.addWidget(self.card_tts_common)
 
-        # 引擎专属配置栈（仅当前页决定高度，避免空白）
-        self.tts_stack = QStackedWidget()
+        # 引擎专属配置栈（仅当前页决定高度与最小高度，彻底避免矮页被高页拉伸）
+        self.tts_stack = AutoHeightStackedWidget()
         self.tts_stack.addWidget(self._build_tts_page_windows())
         self.tts_stack.addWidget(self._build_tts_page_openai())
+        self.tts_stack.addWidget(self._build_tts_page_aliyun())
         layout.addWidget(self.tts_stack)
 
         layout.addStretch(1)
@@ -1082,8 +1162,10 @@ class ControlPanel(QMainWindow):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(14)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         self.card_tts_win = SectionCard(t("tts.win_card_title"), t("tts.win_card_sub"))
+        self.card_tts_win.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(11)
@@ -1141,6 +1223,7 @@ class ControlPanel(QMainWindow):
 
         self.card_tts_win.body_layout.addLayout(grid)
         lay.addWidget(self.card_tts_win)
+        lay.addStretch(1)
         return page
 
     def _build_tts_page_openai(self) -> QWidget:
@@ -1148,9 +1231,11 @@ class ControlPanel(QMainWindow):
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(14)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         # 卡片 2：OpenAI TTS 渠道方案
         self.card_oai_ch = SectionCard(t("tts.oai_ch_title"), t("tts.oai_ch_sub"))
+        self.card_oai_ch.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         ch_row = QHBoxLayout()
         ch_row.setSpacing(8)
         self.lbl_oai_channel = _make_field_label(t("brain.field_channel"))
@@ -1183,6 +1268,7 @@ class ControlPanel(QMainWindow):
 
         # 卡片 3：OpenAI 兼容 TTS 接口配置
         self.card_oai_api = SectionCard(t("tts.oai_api_title"))
+        self.card_oai_api.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
         grid.setVerticalSpacing(11)
@@ -1223,7 +1309,11 @@ class ControlPanel(QMainWindow):
         model_row = QHBoxLayout()
         model_row.setSpacing(8)
         self.combo_oai_tts_model = self._make_searchable_model_combo(t("tts.oai_model_placeholder"))
-        self.combo_oai_tts_model.activated.connect(lambda _: self._schedule_tts_autosave())
+        self.combo_oai_tts_model.activated.connect(self._on_oai_tts_model_committed)
+        if self.combo_oai_tts_model.lineEdit() is not None:
+            self.combo_oai_tts_model.lineEdit().editingFinished.connect(
+                self._on_oai_tts_model_committed
+            )
         model_row.addWidget(self.combo_oai_tts_model, 1)
 
         self.btn_fetch_oai_tts_models = _set_btn_variant(QPushButton(t("common.fetch_models")), "secondary")
@@ -1237,7 +1327,11 @@ class ControlPanel(QMainWindow):
         voice_row = QHBoxLayout()
         voice_row.setSpacing(8)
         self.combo_oai_tts_voice = self._make_searchable_model_combo(t("tts.oai_voice_placeholder"))
-        self.combo_oai_tts_voice.activated.connect(lambda _: self._schedule_tts_autosave())
+        self.combo_oai_tts_voice.activated.connect(self._on_oai_tts_voice_activated)
+        if self.combo_oai_tts_voice.completer() is not None:
+            self.combo_oai_tts_voice.completer().activated.connect(
+                lambda _txt: self._normalize_combo_voice_edit(self.combo_oai_tts_voice)
+            )
         voice_row.addWidget(self.combo_oai_tts_voice, 1)
 
         self.btn_fetch_oai_tts_voices = _set_btn_variant(QPushButton(t("tts.oai_btn_fetch_voices")), "secondary")
@@ -1289,27 +1383,311 @@ class ControlPanel(QMainWindow):
         self.card_oai_api.body_layout.addLayout(grid)
         lay.addWidget(self.card_oai_api)
 
-        # 卡片 4：折叠式高级设置：情绪指令 instructions 透传
+        # 卡片 4：折叠式高级设置：情绪注入方式 + 情绪指令模板 + 硅基流动云端参考音色管理
         self.card_oai_adv = CollapsibleCard(t("tts.oai_adv_title"), expanded=False)
         adv_grid = QGridLayout()
         adv_grid.setHorizontalSpacing(12)
-        adv_grid.setVerticalSpacing(8)
+        adv_grid.setVerticalSpacing(9)
         adv_grid.setColumnStretch(1, 1)
+
+        self.combo_oai_emotion_mode = QComboBox()
+        self.combo_oai_emotion_mode.addItem(
+            t("tts.oai_emotion_mode_instructions"), OAI_TTS_EMOTION_MODE_INSTRUCTIONS
+        )
+        self.combo_oai_emotion_mode.addItem(
+            t("tts.oai_emotion_mode_prefix"), OAI_TTS_EMOTION_MODE_PREFIX
+        )
+        install_wheel_guard(self.combo_oai_emotion_mode)
+        self.combo_oai_emotion_mode.currentIndexChanged.connect(self._on_oai_emotion_mode_changed)
+        self.lbl_oai_emotion_mode = _make_field_label(t("tts.oai_field_emotion_mode"))
+        adv_grid.addWidget(self.lbl_oai_emotion_mode, 0, 0)
+        adv_grid.addWidget(self.combo_oai_emotion_mode, 0, 1)
 
         self.edit_oai_tts_instructions = QLineEdit()
         self.edit_oai_tts_instructions.setPlaceholderText(t("tts.oai_instructions_placeholder"))
         self.edit_oai_tts_instructions.textChanged.connect(self._on_oai_instructions_changed)
         self.lbl_oai_instructions = _make_field_label(t("tts.oai_field_instructions"))
-        adv_grid.addWidget(self.lbl_oai_instructions, 0, 0)
-        adv_grid.addWidget(self.edit_oai_tts_instructions, 0, 1)
+        adv_grid.addWidget(self.lbl_oai_instructions, 1, 0)
+        adv_grid.addWidget(self.edit_oai_tts_instructions, 1, 1)
 
         self.lbl_oai_inst_hint = QLabel(t("tts.oai_instructions_hint"))
         self.lbl_oai_inst_hint.setObjectName("HintLabel")
         self.lbl_oai_inst_hint.setWordWrap(True)
-        adv_grid.addWidget(self.lbl_oai_inst_hint, 1, 1)
+        adv_grid.addWidget(self.lbl_oai_inst_hint, 2, 1)
+
+        sf_row = QHBoxLayout()
+        sf_row.setSpacing(8)
+        self.btn_sf_manage_voices = _set_btn_variant(
+            QPushButton(t("tts.oai_btn_sf_voices")), "secondary"
+        )
+        self.btn_sf_manage_voices.setToolTip(t("tts.oai_btn_sf_voices_tip"))
+        self.btn_sf_manage_voices.clicked.connect(self._on_open_sf_voice_dialog)
+        sf_row.addWidget(self.btn_sf_manage_voices)
+        sf_row.addStretch(1)
+        adv_grid.addLayout(sf_row, 3, 1)
 
         self.card_oai_adv.body_layout.addLayout(adv_grid)
         lay.addWidget(self.card_oai_adv)
+        lay.addStretch(1)
+        return page
+
+    def _build_tts_page_aliyun(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(14)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        # 卡片 1：阿里云百炼 TTS 渠道方案
+        self.card_ali_ch = SectionCard(t("tts.ali_ch_title"), t("tts.ali_ch_sub"))
+        self.card_ali_ch.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        ch_row = QHBoxLayout()
+        ch_row.setSpacing(8)
+        self.lbl_ali_channel = _make_field_label(t("brain.field_channel"))
+        ch_row.addWidget(self.lbl_ali_channel)
+
+        self.combo_ali_tts_channel = QComboBox()
+        self.combo_ali_tts_channel.setMinimumWidth(175)
+        install_wheel_guard(self.combo_ali_tts_channel)
+        self.combo_ali_tts_channel.currentTextChanged.connect(self._on_ali_tts_channel_changed)
+        ch_row.addWidget(self.combo_ali_tts_channel, 1)
+
+        self.btn_save_ach = _set_btn_variant(QPushButton(t("common.save_current")), "secondary")
+        self.btn_save_ach.clicked.connect(self._on_save_current_ali_tts_channel)
+        ch_row.addWidget(self.btn_save_ach)
+
+        self.btn_new_ach = _set_btn_variant(QPushButton(t("common.save_as")), "secondary")
+        self.btn_new_ach.clicked.connect(self._on_save_as_ali_tts_channel)
+        ch_row.addWidget(self.btn_new_ach)
+
+        self.btn_rename_ach = _set_btn_variant(QPushButton(t("common.rename")), "secondary")
+        self.btn_rename_ach.setToolTip(t("tts.ali_btn_rename_tip"))
+        self.btn_rename_ach.clicked.connect(self._on_rename_ali_tts_channel)
+        ch_row.addWidget(self.btn_rename_ach)
+
+        self.btn_del_ach = _set_btn_variant(QPushButton(t("common.delete")), "danger")
+        self.btn_del_ach.clicked.connect(self._on_delete_ali_tts_channel)
+        ch_row.addWidget(self.btn_del_ach)
+        self.card_ali_ch.body_layout.addLayout(ch_row)
+        lay.addWidget(self.card_ali_ch)
+
+        # 卡片 2：阿里云百炼 Qwen-Audio-TTS 接口配置
+        self.card_ali_api = SectionCard(t("tts.ali_api_title"))
+        self.card_ali_api.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(11)
+        grid.setColumnStretch(1, 1)
+
+        self.combo_ali_region = QComboBox()
+        self.combo_ali_region.addItem(t("tts.ali_region_beijing"), ALIYUN_TTS_REGION_BEIJING)
+        self.combo_ali_region.addItem(t("tts.ali_region_singapore"), ALIYUN_TTS_REGION_SINGAPORE)
+        self.combo_ali_region.addItem(t("tts.ali_region_frankfurt"), ALIYUN_TTS_REGION_FRANKFURT)
+        self.combo_ali_region.addItem(t("tts.ali_region_custom"), ALIYUN_TTS_REGION_CUSTOM)
+        install_wheel_guard(self.combo_ali_region)
+        self.combo_ali_region.currentIndexChanged.connect(self._on_ali_region_changed)
+        self.lbl_ali_region = _make_field_label(t("tts.ali_field_region"))
+        grid.addWidget(self.lbl_ali_region, 0, 0)
+        grid.addWidget(self.combo_ali_region, 0, 1)
+
+        ep_col = QVBoxLayout()
+        ep_col.setSpacing(4)
+        self.edit_ali_workspace = QLineEdit()
+        self.edit_ali_workspace.setPlaceholderText(t("tts.ali_workspace_placeholder"))
+        self.edit_ali_workspace.textChanged.connect(self._on_ali_endpoint_changed)
+        ep_col.addWidget(self.edit_ali_workspace)
+
+        self.edit_ali_custom_url = QLineEdit()
+        self.edit_ali_custom_url.setPlaceholderText(t("tts.ali_custom_url_placeholder"))
+        self.edit_ali_custom_url.textChanged.connect(self._on_ali_endpoint_changed)
+        self.edit_ali_custom_url.setVisible(False)
+        ep_col.addWidget(self.edit_ali_custom_url)
+
+        self.lbl_ali_url_preview = QLabel("")
+        self.lbl_ali_url_preview.setObjectName("UrlPreviewLabel")
+        self.lbl_ali_url_preview.setWordWrap(True)
+        self.lbl_ali_url_preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        ep_col.addWidget(self.lbl_ali_url_preview)
+
+        self.lbl_ali_endpoint_field = _make_field_label(t("tts.ali_field_workspace"))
+        grid.addWidget(self.lbl_ali_endpoint_field, 1, 0, Qt.AlignmentFlag.AlignTop)
+        grid.addLayout(ep_col, 1, 1)
+
+        key_row = QHBoxLayout()
+        key_row.setSpacing(8)
+        self.edit_ali_key = QLineEdit()
+        self.edit_ali_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.edit_ali_key.setPlaceholderText(t("tts.ali_key_placeholder"))
+        self.edit_ali_key.textChanged.connect(lambda _: self._schedule_tts_autosave())
+        key_row.addWidget(self.edit_ali_key, 1)
+
+        self.btn_toggle_ali_key = _set_btn_variant(QPushButton(t("common.show")), "secondary")
+        self.btn_toggle_ali_key.setCheckable(True)
+        self.btn_toggle_ali_key.setFixedWidth(86)
+        self.btn_toggle_ali_key.toggled.connect(self._on_toggle_ali_key_visibility)
+        key_row.addWidget(self.btn_toggle_ali_key)
+        self.lbl_ali_key = _make_field_label(t("brain.field_api_key"))
+        grid.addWidget(self.lbl_ali_key, 2, 0)
+        grid.addLayout(key_row, 2, 1)
+
+        self.combo_ali_model = self._make_searchable_model_combo(t("tts.ali_model_placeholder"))
+        self.combo_ali_model.addItems(list(ALIYUN_TTS_MODELS))
+        self.combo_ali_model.activated.connect(self._on_ali_model_committed)
+        if self.combo_ali_model.lineEdit() is not None:
+            self.combo_ali_model.lineEdit().editingFinished.connect(self._on_ali_model_committed)
+        self.combo_ali_model.editTextChanged.connect(lambda _: self._schedule_tts_autosave())
+        self.lbl_ali_model = _make_field_label(t("tts.oai_field_model"))
+        grid.addWidget(self.lbl_ali_model, 3, 0)
+        grid.addWidget(self.combo_ali_model, 3, 1)
+
+        voice_col = QVBoxLayout()
+        voice_col.setSpacing(4)
+        ali_voice_row = QHBoxLayout()
+        ali_voice_row.setSpacing(8)
+        self.combo_ali_voice = self._make_searchable_model_combo(t("tts.ali_voice_placeholder"))
+        self.combo_ali_voice.activated.connect(self._on_ali_voice_activated)
+        if self.combo_ali_voice.completer() is not None:
+            self.combo_ali_voice.completer().activated.connect(
+                lambda _txt: self._normalize_combo_voice_edit(self.combo_ali_voice)
+            )
+        self.combo_ali_voice.editTextChanged.connect(lambda _: self._schedule_tts_autosave())
+        ali_voice_row.addWidget(self.combo_ali_voice, 1)
+
+        self.btn_fetch_ali_voices = _set_btn_variant(
+            QPushButton(t("tts.ali_btn_fetch_voices")), "secondary"
+        )
+        self.btn_fetch_ali_voices.setToolTip(t("tts.ali_fetch_voices_tip"))
+        self.btn_fetch_ali_voices.clicked.connect(self._on_fetch_ali_voices_clicked)
+        ali_voice_row.addWidget(self.btn_fetch_ali_voices)
+        voice_col.addLayout(ali_voice_row)
+
+        self.lbl_ali_voice_hint = QLabel(t("tts.ali_voice_hint"))
+        self.lbl_ali_voice_hint.setObjectName("HintLabel")
+        self.lbl_ali_voice_hint.setWordWrap(True)
+        voice_col.addWidget(self.lbl_ali_voice_hint)
+
+        self.lbl_ali_voice = _make_field_label(t("tts.oai_field_voice"))
+        grid.addWidget(self.lbl_ali_voice, 4, 0, Qt.AlignmentFlag.AlignTop)
+        grid.addLayout(voice_col, 4, 1)
+
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(10)
+        self.spin_ali_rate = QDoubleSpinBox()
+        self.spin_ali_rate.setRange(ALIYUN_TTS_RATE_MIN, ALIYUN_TTS_RATE_MAX)
+        self.spin_ali_rate.setSingleStep(0.05)
+        self.spin_ali_rate.setDecimals(2)
+        self.spin_ali_rate.setValue(1.0)
+        self.spin_ali_rate.setFixedWidth(90)
+        install_wheel_guard(self.spin_ali_rate)
+        self.spin_ali_rate.valueChanged.connect(lambda _: self._schedule_tts_autosave())
+        opt_row.addWidget(self.spin_ali_rate)
+
+        self.lbl_ali_fmt = QLabel(t("tts.ali_field_format"))
+        self.lbl_ali_fmt.setObjectName("FieldLabel")
+        opt_row.addWidget(self.lbl_ali_fmt)
+        self.combo_ali_fmt = QComboBox()
+        self.combo_ali_fmt.addItems(list(ALIYUN_TTS_FORMATS))
+        self.combo_ali_fmt.setFixedWidth(92)
+        install_wheel_guard(self.combo_ali_fmt)
+        self.combo_ali_fmt.currentIndexChanged.connect(lambda _: self._schedule_tts_autosave())
+        opt_row.addWidget(self.combo_ali_fmt)
+
+        self.lbl_ali_timeout = QLabel(t("tts.ali_field_timeout"))
+        self.lbl_ali_timeout.setObjectName("FieldLabel")
+        opt_row.addWidget(self.lbl_ali_timeout)
+        self.spin_ali_timeout = QSpinBox()
+        self.spin_ali_timeout.setRange(ALIYUN_TTS_TIMEOUT_MIN, ALIYUN_TTS_TIMEOUT_MAX)
+        self.spin_ali_timeout.setValue(DEFAULT_ALIYUN_TTS_TIMEOUT_SEC)
+        self.spin_ali_timeout.setSuffix(t("common.unit_sec"))
+        self.spin_ali_timeout.setToolTip(t("tts.ali_timeout_tip"))
+        self.spin_ali_timeout.setFixedWidth(98)
+        install_wheel_guard(self.spin_ali_timeout)
+        self.spin_ali_timeout.valueChanged.connect(lambda _: self._schedule_tts_autosave())
+        opt_row.addWidget(self.spin_ali_timeout)
+        opt_row.addStretch(1)
+
+        self.lbl_ali_params = _make_field_label(t("tts.ali_field_params"))
+        grid.addWidget(self.lbl_ali_params, 5, 0)
+        grid.addLayout(opt_row, 5, 1)
+
+        self.card_ali_api.body_layout.addLayout(grid)
+        lay.addWidget(self.card_ali_api)
+
+        # 卡片 3：默认折叠的高级设置
+        self.card_ali_adv = CollapsibleCard(t("tts.ali_adv_title"), expanded=False)
+        adv_grid = QGridLayout()
+        adv_grid.setHorizontalSpacing(12)
+        adv_grid.setVerticalSpacing(9)
+        adv_grid.setColumnStretch(1, 1)
+
+        self.edit_ali_instruction = QLineEdit()
+        self.edit_ali_instruction.setPlaceholderText(t("tts.ali_instruction_placeholder"))
+        self.edit_ali_instruction.textChanged.connect(self._on_ali_adv_changed)
+        self.lbl_ali_instruction = _make_field_label(t("tts.ali_field_instruction"))
+        adv_grid.addWidget(self.lbl_ali_instruction, 0, 0)
+        adv_grid.addWidget(self.edit_ali_instruction, 0, 1)
+
+        self.lbl_ali_inst_hint = QLabel(t("tts.ali_instruction_hint"))
+        self.lbl_ali_inst_hint.setObjectName("HintLabel")
+        self.lbl_ali_inst_hint.setWordWrap(True)
+        adv_grid.addWidget(self.lbl_ali_inst_hint, 1, 1)
+
+        lang_sr_row = QHBoxLayout()
+        lang_sr_row.setSpacing(10)
+        self.combo_ali_lang = QComboBox()
+        for code in ALIYUN_TTS_LANGUAGE_HINTS:
+            label = t("tts.ali_lang_auto") if not code else code
+            self.combo_ali_lang.addItem(label, code)
+        self.combo_ali_lang.setMinimumWidth(132)
+        install_wheel_guard(self.combo_ali_lang)
+        self.combo_ali_lang.currentIndexChanged.connect(self._on_ali_adv_changed)
+        lang_sr_row.addWidget(self.combo_ali_lang)
+
+        self.lbl_ali_sr = QLabel(t("tts.ali_field_sr"))
+        self.lbl_ali_sr.setObjectName("FieldLabel")
+        lang_sr_row.addWidget(self.lbl_ali_sr)
+        self.combo_ali_sr = QComboBox()
+        for sr in ALIYUN_TTS_SAMPLE_RATES:
+            label = t("tts.ali_sr_default") if sr == 0 else f"{sr} Hz"
+            self.combo_ali_sr.addItem(label, sr)
+        self.combo_ali_sr.setMinimumWidth(132)
+        install_wheel_guard(self.combo_ali_sr)
+        self.combo_ali_sr.currentIndexChanged.connect(self._on_ali_adv_changed)
+        lang_sr_row.addWidget(self.combo_ali_sr)
+        lang_sr_row.addStretch(1)
+
+        self.lbl_ali_lang = _make_field_label(t("tts.ali_field_lang"))
+        adv_grid.addWidget(self.lbl_ali_lang, 2, 0)
+        adv_grid.addLayout(lang_sr_row, 2, 1)
+
+        md_row = QHBoxLayout()
+        md_row.setSpacing(10)
+        self.switch_ali_md_filter = self._register_toggle(checked=True)
+        self.switch_ali_md_filter.toggled.connect(self._on_ali_adv_changed)
+        md_row.addWidget(self.switch_ali_md_filter)
+        self.lbl_ali_md_hint = QLabel(t("tts.ali_md_filter_hint"))
+        self.lbl_ali_md_hint.setObjectName("HintLabel")
+        self.lbl_ali_md_hint.setWordWrap(True)
+        md_row.addWidget(self.lbl_ali_md_hint, 1)
+
+        self.lbl_ali_md = _make_field_label(t("tts.ali_field_md_filter"))
+        adv_grid.addWidget(self.lbl_ali_md, 3, 0)
+        adv_grid.addLayout(md_row, 3, 1)
+
+        ali_mgr_row = QHBoxLayout()
+        ali_mgr_row.setSpacing(8)
+        self.btn_ali_manage_voices = _set_btn_variant(
+            QPushButton(t("tts.ali_btn_manage_voices")), "secondary"
+        )
+        self.btn_ali_manage_voices.setToolTip(t("tts.ali_btn_manage_voices_tip"))
+        self.btn_ali_manage_voices.clicked.connect(self._on_open_ali_voice_dialog)
+        ali_mgr_row.addWidget(self.btn_ali_manage_voices)
+        ali_mgr_row.addStretch(1)
+        adv_grid.addLayout(ali_mgr_row, 4, 1)
+
+        self.card_ali_adv.body_layout.addLayout(adv_grid)
+        lay.addWidget(self.card_ali_adv)
+        lay.addStretch(1)
         return page
 
     # ---------------------- Page 3: 外观立绘 ----------------------
@@ -1581,6 +1959,20 @@ class ControlPanel(QMainWindow):
 
             self._apply_oai_tts_channel_fields(oai)
 
+            # 阿里云百炼 (Qwen-TTS)
+            ali = tts.get("aliyun", {})
+            a_channels = ali.get("channels", {})
+            active_a_ch = str(ali.get("active_channel", DEFAULT_CHANNEL_NAME))
+            self.combo_ali_tts_channel.blockSignals(True)
+            self.combo_ali_tts_channel.clear()
+            self.combo_ali_tts_channel.addItems(list(a_channels.keys()))
+            a_idx = self.combo_ali_tts_channel.findText(active_a_ch)
+            if a_idx >= 0:
+                self.combo_ali_tts_channel.setCurrentIndex(a_idx)
+            self.combo_ali_tts_channel.blockSignals(False)
+
+            self._apply_aliyun_tts_channel_fields(ali)
+
             # Page 3: 外观立绘
             scale_pct = max(PET_SCALE_MIN, min(PET_SCALE_MAX, int(pet.get("scale_percent", 100))))
             self.slider_pet_scale.setValue(scale_pct)
@@ -1590,9 +1982,12 @@ class ControlPanel(QMainWindow):
 
         self._update_brain_url_preview()
         self._update_oai_tts_url_preview()
+        self._update_ali_url_preview()
         self._update_watch_summary()
         self._update_oai_adv_summary()
+        self._update_ali_adv_summary()
         self._update_format_prompt_summary()
+        self.tts_stack.sync_height()
         self.refresh_skin_gallery()
 
     def _apply_brain_channel_fields(self, data: Dict[str, Any]) -> None:
@@ -1619,13 +2014,21 @@ class ControlPanel(QMainWindow):
         voice_name = str(data.get("voice", "alloy"))
         self.edit_oai_tts_url.setText(base_url)
         self.edit_oai_tts_key.setText(str(data.get("api_key", "")))
+        self._last_oai_tts_model = model_name.strip()
         self._restore_cached_models_for_combo("tts", base_url, self.combo_oai_tts_model, model_name)
-        self._restore_cached_voices_for_combo(base_url, voice_name)
+        self._restore_cached_voices_for_combo(base_url, voice_name, model=model_name)
         self.spin_oai_tts_speed.setValue(float(data.get("speed", 1.0)))
         fmt = str(data.get("response_format", "mp3")).strip().lower()
         f_idx = self.combo_oai_tts_fmt.findText(fmt)
         if f_idx >= 0:
             self.combo_oai_tts_fmt.setCurrentIndex(f_idx)
+        emo_mode = normalize_oai_emotion_mode(
+            data.get("emotion_mode", OAI_TTS_EMOTION_MODE_INSTRUCTIONS)
+        )
+        m_idx = self.combo_oai_emotion_mode.findData(emo_mode)
+        self.combo_oai_emotion_mode.blockSignals(True)
+        self.combo_oai_emotion_mode.setCurrentIndex(m_idx if m_idx >= 0 else 0)
+        self.combo_oai_emotion_mode.blockSignals(False)
         self.edit_oai_tts_instructions.setText(str(data.get("instructions_template", "")))
         timeout_val = max(
             OAI_TTS_TIMEOUT_MIN,
@@ -1634,6 +2037,67 @@ class ControlPanel(QMainWindow):
         self.spin_oai_tts_timeout.setValue(timeout_val)
         self._update_oai_adv_summary()
         self._update_oai_tts_url_preview()
+
+    def _apply_aliyun_tts_channel_fields(self, data: Dict[str, Any]) -> None:
+        region = str(data.get("region", ALIYUN_TTS_REGION_BEIJING)).strip().lower()
+        r_idx = self.combo_ali_region.findData(region)
+        self.combo_ali_region.blockSignals(True)
+        self.combo_ali_region.setCurrentIndex(r_idx if r_idx >= 0 else 0)
+        self.combo_ali_region.blockSignals(False)
+
+        self.edit_ali_workspace.setText(str(data.get("workspace_id", "")))
+        self.edit_ali_custom_url.setText(str(data.get("custom_url", "")))
+        self.edit_ali_key.setText(str(data.get("api_key", "")))
+        self._sync_ali_endpoint_mode_ui()
+
+        model_name = str(data.get("model", ALIYUN_TTS_MODELS[0])).strip() or ALIYUN_TTS_MODELS[0]
+        self._last_ali_tts_model = model_name
+        self._populate_model_combo(self.combo_ali_model, list(ALIYUN_TTS_MODELS), model_name)
+
+        if "voice" in data:
+            voice_name = str(data.get("voice") or "").strip()
+        else:
+            compat = get_aliyun_system_voice_ids(model_name)
+            voice_name = compat[0] if compat else ("" if aliyun_model_has_no_system_voices(model_name) else ALIYUN_TTS_PRESET_VOICES[0])
+        self._refresh_ali_voice_combo(model_name, preserve_voice=voice_name, allow_auto_switch=False)
+
+        self.spin_ali_rate.setValue(
+            max(ALIYUN_TTS_RATE_MIN, min(ALIYUN_TTS_RATE_MAX, float(data.get("rate", 1.0))))
+        )
+        fmt = str(data.get("format", "mp3")).strip().lower()
+        f_idx = self.combo_ali_fmt.findText(fmt)
+        self.combo_ali_fmt.setCurrentIndex(f_idx if f_idx >= 0 else 0)
+
+        timeout_val = max(
+            ALIYUN_TTS_TIMEOUT_MIN,
+            min(ALIYUN_TTS_TIMEOUT_MAX, int(data.get("timeout_sec", DEFAULT_ALIYUN_TTS_TIMEOUT_SEC))),
+        )
+        self.spin_ali_timeout.setValue(timeout_val)
+
+        self.edit_ali_instruction.setText(str(data.get("instruction_template", "")))
+
+        raw_lang = data.get("language_hints", "")
+        if isinstance(raw_lang, list):
+            lang_hint = str(raw_lang[0]).strip().lower() if raw_lang else ""
+        else:
+            lang_hint = str(raw_lang or "").strip().lower()
+        l_idx = self.combo_ali_lang.findData(lang_hint)
+        self.combo_ali_lang.blockSignals(True)
+        self.combo_ali_lang.setCurrentIndex(l_idx if l_idx >= 0 else 0)
+        self.combo_ali_lang.blockSignals(False)
+
+        try:
+            sr_val = int(data.get("sample_rate", 0) or 0)
+        except Exception:
+            sr_val = 0
+        s_idx = self.combo_ali_sr.findData(sr_val)
+        self.combo_ali_sr.blockSignals(True)
+        self.combo_ali_sr.setCurrentIndex(s_idx if s_idx >= 0 else 0)
+        self.combo_ali_sr.blockSignals(False)
+
+        self.switch_ali_md_filter.set_checked_instant(bool(data.get("enable_markdown_filter", True)))
+        self._update_ali_url_preview()
+        self._update_ali_adv_summary()
 
     def _collect_brain_channel_payload(self) -> Dict[str, Any]:
         return {
@@ -1650,11 +2114,40 @@ class ControlPanel(QMainWindow):
             "base_url": self.edit_oai_tts_url.text().strip(),
             "api_key": self.edit_oai_tts_key.text().strip(),
             "model": self.combo_oai_tts_model.currentText().strip() or "tts-1",
-            "voice": self.combo_oai_tts_voice.currentText().strip() or "alloy",
+            "voice": self._extract_combo_voice_id(self.combo_oai_tts_voice) or "alloy",
             "speed": float(self.spin_oai_tts_speed.value()),
             "response_format": self.combo_oai_tts_fmt.currentText(),
+            "emotion_mode": normalize_oai_emotion_mode(
+                self.combo_oai_emotion_mode.currentData()
+            ),
             "instructions_template": self.edit_oai_tts_instructions.text().strip(),
             "timeout_sec": int(self.spin_oai_tts_timeout.value()),
+        }
+
+    def _collect_aliyun_tts_channel_payload(self) -> Dict[str, Any]:
+        model_name = self.combo_ali_model.currentText().strip() or ALIYUN_TTS_MODELS[0]
+        raw_voice = self._extract_combo_voice_id(self.combo_ali_voice)
+        if raw_voice:
+            voice_val = raw_voice
+        elif aliyun_model_has_no_system_voices(model_name):
+            voice_val = ""
+        else:
+            compat = get_aliyun_system_voice_ids(model_name)
+            voice_val = compat[0] if compat else ALIYUN_TTS_PRESET_VOICES[0]
+        return {
+            "region": str(self.combo_ali_region.currentData() or ALIYUN_TTS_REGION_BEIJING),
+            "workspace_id": self.edit_ali_workspace.text().strip(),
+            "custom_url": self.edit_ali_custom_url.text().strip(),
+            "api_key": self.edit_ali_key.text().strip(),
+            "model": model_name,
+            "voice": voice_val,
+            "rate": float(self.spin_ali_rate.value()),
+            "format": self.combo_ali_fmt.currentText() or "mp3",
+            "timeout_sec": int(self.spin_ali_timeout.value()),
+            "instruction_template": self.edit_ali_instruction.text().strip(),
+            "language_hints": str(self.combo_ali_lang.currentData() or "").strip(),
+            "sample_rate": int(self.combo_ali_sr.currentData() or 0),
+            "enable_markdown_filter": bool(self.switch_ali_md_filter.isChecked()),
         }
 
     def _save_brain_fields_to_config(self) -> None:
@@ -1686,6 +2179,14 @@ class ControlPanel(QMainWindow):
             or self.config_mgr.get_active_oai_tts_channel_name()
         )
         self.config_mgr.save_oai_tts_channel(oai_ch_name, oai_payload, set_active=True, save=False)
+
+        ali_payload = self._collect_aliyun_tts_channel_payload()
+        ali_ch_name = (
+            self.combo_ali_tts_channel.currentText().strip()
+            or self.config_mgr.get_active_aliyun_tts_channel_name()
+        )
+        self.config_mgr.save_aliyun_tts_channel(ali_ch_name, ali_payload, set_active=True, save=False)
+
         win_voice = str(self.combo_win_voice.currentData() or "").strip()
         self.config_mgr.update_section(
             "tts",
@@ -1700,6 +2201,10 @@ class ControlPanel(QMainWindow):
                 "openai": {
                     **oai_payload,
                     "timeout_sec": int(self.spin_oai_tts_timeout.value()),
+                },
+                "aliyun": {
+                    **ali_payload,
+                    "timeout_sec": int(self.spin_ali_timeout.value()),
                 },
             },
             save=True,
@@ -2222,6 +2727,8 @@ class ControlPanel(QMainWindow):
     def _tts_engine_display_label(engine_id: str) -> str:
         if engine_id == TTS_ENGINE_OPENAI:
             return t("tts.engine_openai")
+        if engine_id == TTS_ENGINE_ALIYUN:
+            return t("tts.engine_aliyun")
         return t("tts.engine_windows")
 
     @staticmethod
@@ -2274,12 +2781,7 @@ class ControlPanel(QMainWindow):
         self.combo_tts_engine.blockSignals(True)
         self.combo_tts_engine.setCurrentIndex(index)
         self.combo_tts_engine.blockSignals(False)
-        for i in range(self.tts_stack.count()):
-            w = self.tts_stack.widget(i)
-            policy = QSizePolicy.Policy.Preferred if i == index else QSizePolicy.Policy.Ignored
-            w.setSizePolicy(QSizePolicy.Policy.Expanding, policy)
         self.tts_stack.setCurrentIndex(index)
-        self.tts_stack.adjustSize()
 
     def _on_tts_engine_combo_changed(self, index: int) -> None:
         if index < 0 or index >= len(self._tts_engine_ids):
@@ -2342,25 +2844,512 @@ class ControlPanel(QMainWindow):
     def _on_fetch_oai_tts_voices_clicked(self) -> None:
         url = self.edit_oai_tts_url.text().strip()
         key = self.edit_oai_tts_key.text().strip()
+        model = self.combo_oai_tts_model.currentText().strip()
         if not url:
             self.toast.warning(t("tts.toast_need_url"))
             return
         self._flush_pending_autosaves()
         self.btn_fetch_oai_tts_voices.setEnabled(False)
         self.btn_fetch_oai_tts_voices.setText(t("common.fetching"))
-        self.fetch_oai_voices_requested.emit(url, key)
+        self.fetch_oai_voices_requested.emit(url, key, model)
+
+    def _on_oai_emotion_mode_changed(self) -> None:
+        self._update_oai_adv_summary()
+        self._schedule_tts_autosave()
 
     def _on_oai_instructions_changed(self) -> None:
         self._update_oai_adv_summary()
         self._schedule_tts_autosave()
 
     def _update_oai_adv_summary(self) -> None:
+        mode = normalize_oai_emotion_mode(self.combo_oai_emotion_mode.currentData())
         tmpl = self.edit_oai_tts_instructions.text().strip()
         if tmpl:
-            shown = tmpl if len(tmpl) <= 22 else tmpl[:20] + "…"
-            self.card_oai_adv.set_summary(t("tts.oai_adv_summary_on", shown=shown))
+            shown = tmpl if len(tmpl) <= 20 else tmpl[:18] + "…"
+            if mode == OAI_TTS_EMOTION_MODE_PREFIX:
+                self.card_oai_adv.set_summary(t("tts.oai_adv_summary_prefix_on", shown=shown))
+            else:
+                self.card_oai_adv.set_summary(t("tts.oai_adv_summary_inst_on", shown=shown))
         else:
-            self.card_oai_adv.set_summary(t("tts.oai_adv_summary_off"))
+            if mode == OAI_TTS_EMOTION_MODE_PREFIX:
+                self.card_oai_adv.set_summary(t("tts.oai_adv_summary_prefix_off"))
+            else:
+                self.card_oai_adv.set_summary(t("tts.oai_adv_summary_off"))
+
+    def _on_oai_tts_voice_activated(self, index: int) -> None:
+        if 0 <= index < self.combo_oai_tts_voice.count():
+            data = self.combo_oai_tts_voice.itemData(index)
+            if isinstance(data, str) and data.strip():
+                self.combo_oai_tts_voice.blockSignals(True)
+                self.combo_oai_tts_voice.setEditText(data.strip())
+                self.combo_oai_tts_voice.blockSignals(False)
+        self._schedule_tts_autosave()
+
+    def _on_oai_tts_model_committed(self, *_args) -> None:
+        if self._loading_ui:
+            return
+        url = self.edit_oai_tts_url.text().strip()
+        new_model = self.combo_oai_tts_model.currentText().strip()
+        old_model = self._last_oai_tts_model
+        if new_model != old_model and is_siliconflow_url(url):
+            effective_new = new_model or SILICONFLOW_DEFAULT_TTS_MODEL
+            cur_voice = self._extract_combo_voice_id(self.combo_oai_tts_voice)
+            # 若当前音色属于旧模型的硅基流动官方 8 预设，自动同步更新为新模型前缀
+            updated_voice = cur_voice
+            if ":" in cur_voice and not cur_voice.lower().startswith("speech:"):
+                _prefix, suffix = cur_voice.rsplit(":", 1)
+                if suffix in SILICONFLOW_PRESET_VOICE_NAMES:
+                    updated_voice = f"{effective_new}:{suffix}"
+
+            # 保留当前下拉里的云端自定义音色，仅刷新 8 个官方预设前缀
+            existing_cloud: List[str] = []
+            seen = set()
+            for i in range(self.combo_oai_tts_voice.count()):
+                raw_val = self.combo_oai_tts_voice.itemData(i)
+                val = str(raw_val).strip() if isinstance(raw_val, str) and raw_val.strip() else self.combo_oai_tts_voice.itemText(i).strip()
+                if not val or val in seen:
+                    continue
+                is_old_preset = (
+                    ":" in val
+                    and not val.lower().startswith("speech:")
+                    and val.rsplit(":", 1)[1] in SILICONFLOW_PRESET_VOICE_NAMES
+                )
+                if not is_old_preset:
+                    seen.add(val)
+                    existing_cloud.append(val)
+
+            merged = list(existing_cloud)
+            for preset in build_siliconflow_preset_voices(effective_new):
+                if preset not in seen:
+                    seen.add(preset)
+                    merged.append(preset)
+
+            cache_key = get_openai_voices_cache_key(url, model=effective_new)
+            if cache_key:
+                self._oai_voices_cache[cache_key] = list(merged)
+            self._populate_oai_voice_combo(merged, updated_voice)
+        self._last_oai_tts_model = new_model
+        self._schedule_tts_autosave()
+
+    def _on_open_sf_voice_dialog(self) -> None:
+        url = self.edit_oai_tts_url.text().strip()
+        key = self.edit_oai_tts_key.text().strip()
+        model = self.combo_oai_tts_model.currentText().strip()
+        dlg = SiliconFlowVoiceDialog(
+            base_url=url,
+            api_key=key,
+            model=model,
+            theme=self._theme,
+            parent=self,
+        )
+        dlg.voice_selected.connect(self._on_sf_voice_selected)
+        dlg.voices_mutated.connect(self._on_sf_voices_mutated)
+        dlg.log_message.connect(self.append_log)
+        dlg.exec()
+
+    def _on_sf_voice_selected(self, uri: str) -> None:
+        clean_uri = (uri or "").strip()
+        if not clean_uri:
+            return
+        self.combo_oai_tts_voice.blockSignals(True)
+        found = False
+        for i in range(self.combo_oai_tts_voice.count()):
+            val = self.combo_oai_tts_voice.itemData(i)
+            if val == clean_uri or self.combo_oai_tts_voice.itemText(i) == clean_uri:
+                found = True
+                break
+        if not found:
+            label = self._oai_voice_labels.get(clean_uri, clean_uri)
+            self.combo_oai_tts_voice.insertItem(0, label, clean_uri)
+        self.combo_oai_tts_voice.setCurrentIndex(-1)
+        self.combo_oai_tts_voice.setEditText(clean_uri)
+        self.combo_oai_tts_voice.blockSignals(False)
+        self._schedule_tts_autosave()
+
+    def _on_sf_voices_mutated(self, cloud_uris: List[str]) -> None:
+        url = self.edit_oai_tts_url.text().strip()
+        model = self.combo_oai_tts_model.currentText().strip()
+        cache_key = get_openai_voices_cache_key(url, model=model)
+        merged: List[str] = []
+        seen = set()
+        for uri in cloud_uris:
+            u = str(uri or "").strip()
+            if u and u not in seen:
+                seen.add(u)
+                merged.append(u)
+        if is_siliconflow_url(url):
+            for preset in build_siliconflow_preset_voices(model):
+                if preset not in seen:
+                    seen.add(preset)
+                    merged.append(preset)
+        if cache_key:
+            self._oai_voices_cache[cache_key] = list(merged)
+        current_text = self._extract_combo_voice_id(self.combo_oai_tts_voice)
+        self._populate_oai_voice_combo(merged, current_text)
+
+    # ---------------------- 阿里云百炼 (Qwen / CosyVoice TTS) 交互 ----------------------
+
+    def _get_ali_customization_cache_key(self) -> str:
+        region = str(self.combo_ali_region.currentData() or ALIYUN_TTS_REGION_BEIJING)
+        ws = self.edit_ali_workspace.text().strip()
+        custom_url = self.edit_ali_custom_url.text().strip()
+        endpoint, valid, _ = build_aliyun_customization_endpoint(region, ws, custom_url)
+        return endpoint if valid and endpoint else ""
+
+    def _get_cached_ali_custom_voices(self) -> List[AliyunCustomVoiceItem]:
+        key = self._get_ali_customization_cache_key()
+        if not key:
+            return []
+        return list(self._ali_custom_voices_cache.get(key, []))
+
+    def _build_ali_voice_entries(self, model: str) -> List[Tuple[str, str]]:
+        """
+        构建百炼 Voice 下拉条目 [(display_label, pure_voice_id)]：
+        1. 匹配当前 model 的已拉取云端自定义音色置顶；
+        2. 拼接当前 model 兼容的内置系统音色（附带简洁可读备注）。
+        """
+        clean_model = (model or "").strip()
+        entries: List[Tuple[str, str]] = []
+        seen = set()
+        custom_tag = t("tts.ali_custom_voice_tag")
+
+        for item in self._get_cached_ali_custom_voices():
+            if not item.voice_id or item.voice_id in seen:
+                continue
+            if item.target_model and clean_model and item.target_model != clean_model:
+                continue
+            seen.add(item.voice_id)
+            status_suffix = f" · {item.status}" if item.status and item.status != "OK" else ""
+            label = f"{item.voice_id} · [{custom_tag}{status_suffix}]"
+            entries.append((label, item.voice_id))
+
+        is_en = get_language() == LANG_EN
+        for vid, zh_desc, en_desc in get_aliyun_system_voices(clean_model):
+            if vid in seen:
+                continue
+            seen.add(vid)
+            desc = en_desc if is_en else zh_desc
+            label = f"{vid} · {desc}" if desc else vid
+            entries.append((label, vid))
+
+        return entries
+
+    def _update_ali_voice_hint(self, model: str) -> None:
+        if aliyun_model_has_no_system_voices(model):
+            self.lbl_ali_voice_hint.setObjectName("WarnHintLabel")
+            self.lbl_ali_voice_hint.setText(t("tts.ali_voice_hint_no_sys"))
+        else:
+            self.lbl_ali_voice_hint.setObjectName("HintLabel")
+            self.lbl_ali_voice_hint.setText(t("tts.ali_voice_hint"))
+        self.lbl_ali_voice_hint.style().unpolish(self.lbl_ali_voice_hint)
+        self.lbl_ali_voice_hint.style().polish(self.lbl_ali_voice_hint)
+
+    def _refresh_ali_voice_combo(
+        self,
+        model: str,
+        preserve_voice: str,
+        allow_auto_switch: bool = False,
+    ) -> str:
+        """
+        刷新百炼 Voice 下拉框为「当前模型匹配的云端自定义音色 + 当前模型兼容系统音色」。
+        当 allow_auto_switch=True 且当前音色明显属于其他旧模型的系统音色时，
+        平滑切换到新模型首个默认合法音色（无系统音色模型则选首个匹配自定义音色或清空）并弹柔和 Toast。
+        返回最终生效的纯 voice_id。
+        """
+        clean_model = (model or "").strip()
+        clean_voice = (preserve_voice or "").strip()
+        entries = self._build_ali_voice_entries(clean_model)
+        self._update_ali_voice_hint(clean_model)
+
+        final_voice = clean_voice
+        toast_msg = ""
+        if allow_auto_switch and clean_model:
+            # 判断是否跨模型不兼容：1) 属于其他模型的系统音色；2) 属于缓存里绑定其他模型的云端自定义音色
+            incompatible = is_aliyun_voice_incompatible_system_voice(clean_model, clean_voice)
+            if not incompatible and clean_voice:
+                for item in self._get_cached_ali_custom_voices():
+                    if item.voice_id == clean_voice and item.target_model and item.target_model != clean_model:
+                        incompatible = True
+                        break
+            if incompatible or (not clean_voice and entries):
+                if entries:
+                    final_voice = entries[0][1]
+                    if final_voice != clean_voice:
+                        toast_msg = t(
+                            "tts.ali_toast_voice_auto_switched",
+                            model=clean_model,
+                            voice=final_voice,
+                        )
+                elif aliyun_model_has_no_system_voices(clean_model):
+                    final_voice = ""
+                    if clean_voice:
+                        toast_msg = t("tts.ali_toast_voice_cleared_no_sys", model=clean_model)
+
+        self._populate_voice_combo(self.combo_ali_voice, entries, final_voice)
+        if toast_msg:
+            self.toast.info(toast_msg, duration_ms=3400)
+        return final_voice
+
+    def _on_ali_model_committed(self, *_args) -> None:
+        if self._loading_ui:
+            return
+        new_model = self.combo_ali_model.currentText().strip()
+        if new_model == self._last_ali_tts_model:
+            return
+        self._last_ali_tts_model = new_model
+        cur_voice = self._extract_combo_voice_id(self.combo_ali_voice)
+        self._refresh_ali_voice_combo(new_model, preserve_voice=cur_voice, allow_auto_switch=True)
+        self._schedule_tts_autosave()
+
+    def _on_ali_voice_activated(self, index: int) -> None:
+        if 0 <= index < self.combo_ali_voice.count():
+            data = self.combo_ali_voice.itemData(index)
+            if isinstance(data, str) and data.strip():
+                self.combo_ali_voice.blockSignals(True)
+                self.combo_ali_voice.setEditText(data.strip())
+                self.combo_ali_voice.blockSignals(False)
+        self._schedule_tts_autosave()
+
+    def _on_fetch_ali_voices_clicked(self) -> None:
+        region = str(self.combo_ali_region.currentData() or ALIYUN_TTS_REGION_BEIJING)
+        ws = self.edit_ali_workspace.text().strip()
+        custom_url = self.edit_ali_custom_url.text().strip()
+        key = self.edit_ali_key.text().strip()
+        model = self.combo_ali_model.currentText().strip() or ALIYUN_TTS_MODELS[0]
+        cur_voice = self._extract_combo_voice_id(self.combo_ali_voice)
+
+        endpoint, valid, _ = build_aliyun_customization_endpoint(region, ws, custom_url)
+        if not valid or not endpoint:
+            self._refresh_ali_voice_combo(model, preserve_voice=cur_voice, allow_auto_switch=False)
+            self.toast.warning(t("tts.ali_toast_need_endpoint"))
+            return
+        if not key:
+            self._refresh_ali_voice_combo(model, preserve_voice=cur_voice, allow_auto_switch=False)
+            self.toast.warning(t("tts.ali_toast_need_key"))
+            return
+
+        self._flush_pending_autosaves()
+        self.btn_fetch_ali_voices.setEnabled(False)
+        self.btn_fetch_ali_voices.setText(t("common.fetching"))
+        self.fetch_aliyun_voices_requested.emit(region, ws, custom_url, key)
+
+    def _on_open_ali_voice_dialog(self) -> None:
+        region = str(self.combo_ali_region.currentData() or ALIYUN_TTS_REGION_BEIJING)
+        ws = self.edit_ali_workspace.text().strip()
+        custom_url = self.edit_ali_custom_url.text().strip()
+        key = self.edit_ali_key.text().strip()
+        model = self.combo_ali_model.currentText().strip() or ALIYUN_TTS_MODELS[0]
+        dlg = AliyunVoiceDialog(
+            region=region,
+            workspace_id=ws,
+            custom_url=custom_url,
+            api_key=key,
+            model=model,
+            theme=self._theme,
+            parent=self,
+        )
+        dlg.voice_selected.connect(self._on_ali_voice_selected)
+        dlg.voices_mutated.connect(self._on_ali_voices_mutated)
+        dlg.log_message.connect(self.append_log)
+        dlg.exec()
+
+    def _on_ali_voice_selected(self, voice_id: str, target_model: str, status: str = "") -> None:
+        clean_vid = (voice_id or "").strip()
+        clean_model = (target_model or "").strip()
+        if not clean_vid:
+            return
+        if clean_model:
+            self.combo_ali_model.blockSignals(True)
+            idx = self.combo_ali_model.findText(clean_model)
+            if idx >= 0:
+                self.combo_ali_model.setCurrentIndex(idx)
+            else:
+                self.combo_ali_model.setEditText(clean_model)
+            self.combo_ali_model.blockSignals(False)
+            self._last_ali_tts_model = clean_model
+        effective_model = self.combo_ali_model.currentText().strip() or ALIYUN_TTS_MODELS[0]
+        # 确保该新音色也在内存缓存中可见，方便下拉立刻列出
+        cache_key = self._get_ali_customization_cache_key()
+        if cache_key:
+            cached = list(self._ali_custom_voices_cache.get(cache_key, []))
+            if not any(v.voice_id == clean_vid for v in cached):
+                cached.insert(
+                    0,
+                    AliyunCustomVoiceItem(
+                        voice_id=clean_vid,
+                        target_model=clean_model or effective_model,
+                        status=(status or "").strip().upper(),
+                    ),
+                )
+                self._ali_custom_voices_cache[cache_key] = cached
+        self._refresh_ali_voice_combo(effective_model, preserve_voice=clean_vid, allow_auto_switch=False)
+        status_upper = (status or "").strip().upper()
+        if status_upper and status_upper != "OK":
+            self.toast.info(
+                t("tts.ali_toast_voice_deploying", voice=clean_vid, status=status_upper),
+                duration_ms=4200,
+            )
+        self._schedule_tts_autosave()
+
+    def _on_ali_voices_mutated(self, items: List[Any]) -> None:
+        cache_key = self._get_ali_customization_cache_key()
+        parsed = [it for it in items if isinstance(it, AliyunCustomVoiceItem)]
+        if cache_key:
+            self._ali_custom_voices_cache[cache_key] = parsed
+        model = self.combo_ali_model.currentText().strip() or ALIYUN_TTS_MODELS[0]
+        cur_voice = self._extract_combo_voice_id(self.combo_ali_voice)
+        self._refresh_ali_voice_combo(model, preserve_voice=cur_voice, allow_auto_switch=False)
+
+    def _sync_ali_endpoint_mode_ui(self) -> None:
+        is_custom = str(self.combo_ali_region.currentData() or "") == ALIYUN_TTS_REGION_CUSTOM
+        self.edit_ali_workspace.setVisible(not is_custom)
+        self.edit_ali_custom_url.setVisible(is_custom)
+        self.lbl_ali_endpoint_field.setText(
+            t("tts.ali_field_custom_url") if is_custom else t("tts.ali_field_workspace")
+        )
+        self.tts_stack.sync_height()
+
+    def _on_ali_region_changed(self) -> None:
+        self._sync_ali_endpoint_mode_ui()
+        self._update_ali_url_preview()
+        self._schedule_tts_autosave()
+
+    def _on_ali_endpoint_changed(self) -> None:
+        self._update_ali_url_preview()
+        self._schedule_tts_autosave()
+
+    def _update_ali_url_preview(self) -> None:
+        region = str(self.combo_ali_region.currentData() or ALIYUN_TTS_REGION_BEIJING)
+        ws = self.edit_ali_workspace.text().strip()
+        custom_url = self.edit_ali_custom_url.text().strip()
+        self.lbl_ali_url_preview.setText(format_aliyun_endpoint_preview(region, ws, custom_url))
+
+    def _on_toggle_ali_key_visibility(self, checked: bool) -> None:
+        self.edit_ali_key.setEchoMode(
+            QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
+        )
+        self.btn_toggle_ali_key.setText(t("common.hide") if checked else t("common.show"))
+
+    def _on_ali_adv_changed(self) -> None:
+        self._update_ali_adv_summary()
+        self._schedule_tts_autosave()
+
+    def _update_ali_adv_summary(self) -> None:
+        parts: List[str] = []
+        inst = self.edit_ali_instruction.text().strip()
+        if inst:
+            shown = inst if len(inst) <= 14 else inst[:12] + "…"
+            parts.append(t("tts.ali_adv_summary_inst", shown=shown))
+        lang = str(self.combo_ali_lang.currentData() or "").strip()
+        if lang:
+            parts.append(lang)
+        sr = int(self.combo_ali_sr.currentData() or 0)
+        if sr > 0:
+            parts.append(f"{sr}Hz")
+        if self.switch_ali_md_filter.isChecked():
+            parts.append(t("tts.ali_adv_summary_md"))
+        self.card_ali_adv.set_summary(" · ".join(parts) if parts else t("tts.ali_adv_summary_default"))
+
+    def _on_ali_tts_channel_changed(self, name: str) -> None:
+        if self._loading_ui or not name:
+            return
+        self._tts_autosave_timer.stop()
+        ch = self.config_mgr.set_active_aliyun_tts_channel(name, save=True)
+        if ch is None:
+            return
+        self._loading_ui = True
+        try:
+            self._apply_aliyun_tts_channel_fields(ch)
+        finally:
+            self._loading_ui = False
+        self.append_log("INFO", f"已切换阿里云百炼 TTS 渠道：「{name}」（模型：{ch.get('model', '')}）")
+        self.toast.success(t("tts.toast_ch_switched", name=name))
+        self.config_updated.emit()
+
+    def _on_save_current_ali_tts_channel(self) -> None:
+        self._tts_autosave_timer.stop()
+        name = self.combo_ali_tts_channel.currentText().strip() or DEFAULT_CHANNEL_NAME
+        payload = self._collect_aliyun_tts_channel_payload()
+        self.config_mgr.save_aliyun_tts_channel(name, payload, set_active=True, save=True)
+        self.append_log("INFO", f"已更新并保存阿里云百炼 TTS 渠道：「{name}」")
+        self.toast.success(t("tts.toast_ch_saved", name=name))
+        self.config_updated.emit()
+
+    def _on_save_as_ali_tts_channel(self) -> None:
+        new_name, ok = QInputDialog.getText(
+            self, t("tts.ali_dlg_save_as_title"), t("tts.ali_dlg_save_as_label")
+        )
+        if not ok:
+            return
+        new_name = new_name.strip()
+        if not new_name:
+            self.toast.warning(t("brain.toast_ch_empty"))
+            return
+        self._tts_autosave_timer.stop()
+        payload = self._collect_aliyun_tts_channel_payload()
+        self.config_mgr.save_aliyun_tts_channel(new_name, payload, set_active=True, save=True)
+        self._loading_ui = True
+        try:
+            if self.combo_ali_tts_channel.findText(new_name) < 0:
+                self.combo_ali_tts_channel.addItem(new_name)
+            self.combo_ali_tts_channel.setCurrentText(new_name)
+        finally:
+            self._loading_ui = False
+        self.append_log("INFO", f"已新建并切换到阿里云百炼 TTS 渠道：「{new_name}」")
+        self.toast.success(t("tts.toast_ch_cloned", name=new_name))
+        self.config_updated.emit()
+
+    def _on_rename_ali_tts_channel(self) -> None:
+        old_name = self.combo_ali_tts_channel.currentText().strip()
+        if not old_name:
+            return
+        new_name, ok = QInputDialog.getText(
+            self,
+            t("tts.ali_dlg_rename_title"),
+            t("tts.ali_dlg_rename_label", name=old_name),
+            text=old_name,
+        )
+        if not ok:
+            return
+        new_name = new_name.strip()
+        if not new_name:
+            self.toast.warning(t("brain.toast_ch_empty"))
+            return
+        if new_name == old_name:
+            return
+        if new_name in self.config_mgr.get_aliyun_tts_channels():
+            self.toast.warning(t("tts.toast_ch_exists", name=new_name))
+            return
+        if self.config_mgr.rename_aliyun_tts_channel(old_name, new_name, save=True):
+            self.combo_ali_tts_channel.blockSignals(True)
+            idx = self.combo_ali_tts_channel.findText(old_name)
+            if idx >= 0:
+                self.combo_ali_tts_channel.setItemText(idx, new_name)
+                self.combo_ali_tts_channel.setCurrentIndex(idx)
+            self.combo_ali_tts_channel.blockSignals(False)
+            self.append_log("INFO", f"已将阿里云百炼 TTS 渠道「{old_name}」重命名为「{new_name}」")
+            self.toast.success(t("brain.toast_ch_renamed", name=new_name))
+            self.config_updated.emit()
+
+    def _on_delete_ali_tts_channel(self) -> None:
+        name = self.combo_ali_tts_channel.currentText().strip()
+        if len(self.config_mgr.get_aliyun_tts_channels()) <= 1:
+            self.toast.warning(t("tts.ali_toast_ch_keep_one"))
+            return
+        reply = QMessageBox.question(
+            self,
+            t("brain.dlg_del_title"),
+            t("tts.ali_dlg_del_text", name=name),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._tts_autosave_timer.stop()
+        if self.config_mgr.delete_aliyun_tts_channel(name, save=True):
+            self.load_from_config()
+            self.append_log("INFO", f"已删除阿里云百炼 TTS 渠道：「{name}」")
+            self.toast.success(t("tts.toast_ch_deleted", name=name))
+            self.config_updated.emit()
 
     def _on_oai_tts_channel_changed(self, name: str) -> None:
         if self._loading_ui or not name:
@@ -2480,6 +3469,58 @@ class ControlPanel(QMainWindow):
         self.toast.info(t("tts.toast_testing"))
         self.test_tts_requested.emit(text, emo)
 
+    @staticmethod
+    def _extract_combo_voice_id(combo: QComboBox) -> str:
+        """从带可读备注的音色下拉框安全提取纯 voice_id / uri，确保输入框与 config.json 绝对干净。"""
+        text = combo.currentText().strip()
+        if not text:
+            return ""
+        for i in range(combo.count()):
+            if combo.itemText(i) == text:
+                data = combo.itemData(i)
+                if isinstance(data, str) and data.strip():
+                    return data.strip()
+        # 兜底：若仍保留了 " · " 格式化展示，识别硅基流动 ("昵称 · speech:...") 或百炼 ("voice_id · 描述")
+        if " · " in text:
+            left, right = text.split(" · ", 1)
+            if right.strip().lower().startswith("speech:"):
+                return right.strip()
+            return left.strip()
+        return text
+
+    def _normalize_combo_voice_edit(self, combo: QComboBox) -> None:
+        pure = self._extract_combo_voice_id(combo)
+        if pure and pure != combo.currentText().strip():
+            combo.blockSignals(True)
+            combo.setEditText(pure)
+            combo.blockSignals(False)
+
+    @staticmethod
+    def _populate_voice_combo(
+        combo: QComboBox,
+        entries: List[Tuple[str, str]],
+        preserve_voice: str,
+    ) -> None:
+        """填充带可读备注的音色下拉框：下拉项展示可读文案、Qt.UserRole 存纯 ID、输入框始终保持纯 ID。"""
+        current = (preserve_voice or "").strip()
+        combo.blockSignals(True)
+        combo.clear()
+        for label, pure_id in entries:
+            combo.addItem(label, pure_id)
+        combo.setCurrentIndex(-1)
+        combo.setEditText(current)
+        combo.blockSignals(False)
+
+    def _populate_oai_voice_combo(self, voices: List[str], preserve_voice: str) -> None:
+        entries: List[Tuple[str, str]] = []
+        for vid in voices:
+            clean = str(vid or "").strip()
+            if not clean:
+                continue
+            label = self._oai_voice_labels.get(clean, clean)
+            entries.append((label, clean))
+        self._populate_voice_combo(self.combo_oai_tts_voice, entries, preserve_voice)
+
     def _populate_model_combo(self, combo: QComboBox, models: List[str], preserve_text: str) -> None:
         current = (preserve_text or "").strip()
         combo.blockSignals(True)
@@ -2505,10 +3546,15 @@ class ControlPanel(QMainWindow):
         cached = self._models_cache.get((kind, ep.models_url), []) if ep.models_url else []
         self._populate_model_combo(combo, cached, current_model)
 
-    def _restore_cached_voices_for_combo(self, base_url: str, current_voice: str) -> None:
-        cache_key = get_openai_voices_cache_key(base_url)
+    def _restore_cached_voices_for_combo(
+        self,
+        base_url: str,
+        current_voice: str,
+        model: str = "",
+    ) -> None:
+        cache_key = get_openai_voices_cache_key(base_url, model=model)
         cached = self._oai_voices_cache.get(cache_key, []) if cache_key else []
-        self._populate_model_combo(self.combo_oai_tts_voice, cached, current_voice)
+        self._populate_oai_voice_combo(cached, current_voice)
 
     # ---------------------- 外观立绘管理（自适应网格卡片墙） ----------------------
 
@@ -3037,10 +4083,98 @@ class ControlPanel(QMainWindow):
         self.spin_oai_tts_timeout.setToolTip(t("tts.oai_timeout_tip"))
 
         self.card_oai_adv.set_title(t("tts.oai_adv_title"))
+        self.lbl_oai_emotion_mode.setText(t("tts.oai_field_emotion_mode"))
+        self.combo_oai_emotion_mode.blockSignals(True)
+        for i in range(self.combo_oai_emotion_mode.count()):
+            m_val = self.combo_oai_emotion_mode.itemData(i)
+            if m_val == OAI_TTS_EMOTION_MODE_PREFIX:
+                self.combo_oai_emotion_mode.setItemText(i, t("tts.oai_emotion_mode_prefix"))
+            else:
+                self.combo_oai_emotion_mode.setItemText(i, t("tts.oai_emotion_mode_instructions"))
+        self.combo_oai_emotion_mode.blockSignals(False)
         self.lbl_oai_instructions.setText(t("tts.oai_field_instructions"))
         self.edit_oai_tts_instructions.setPlaceholderText(t("tts.oai_instructions_placeholder"))
         self.lbl_oai_inst_hint.setText(t("tts.oai_instructions_hint"))
+        self.btn_sf_manage_voices.setText(t("tts.oai_btn_sf_voices"))
+        self.btn_sf_manage_voices.setToolTip(t("tts.oai_btn_sf_voices_tip"))
         self._update_oai_adv_summary()
+
+        # Page 2-3: 阿里云百炼 (Qwen-TTS)
+        self.card_ali_ch.set_title(t("tts.ali_ch_title"))
+        self.card_ali_ch.set_subtitle(t("tts.ali_ch_sub"))
+        self.lbl_ali_channel.setText(t("brain.field_channel"))
+        self.btn_save_ach.setText(t("common.save_current"))
+        self.btn_new_ach.setText(t("common.save_as"))
+        self.btn_rename_ach.setText(t("common.rename"))
+        self.btn_rename_ach.setToolTip(t("tts.ali_btn_rename_tip"))
+        self.btn_del_ach.setText(t("common.delete"))
+
+        self.card_ali_api.set_title(t("tts.ali_api_title"))
+        self.lbl_ali_region.setText(t("tts.ali_field_region"))
+        self.combo_ali_region.blockSignals(True)
+        _region_i18n = {
+            ALIYUN_TTS_REGION_BEIJING: "tts.ali_region_beijing",
+            ALIYUN_TTS_REGION_SINGAPORE: "tts.ali_region_singapore",
+            ALIYUN_TTS_REGION_FRANKFURT: "tts.ali_region_frankfurt",
+            ALIYUN_TTS_REGION_CUSTOM: "tts.ali_region_custom",
+        }
+        for i in range(self.combo_ali_region.count()):
+            r_val = self.combo_ali_region.itemData(i)
+            if r_val in _region_i18n:
+                self.combo_ali_region.setItemText(i, t(_region_i18n[r_val]))
+        self.combo_ali_region.blockSignals(False)
+        self.edit_ali_workspace.setPlaceholderText(t("tts.ali_workspace_placeholder"))
+        self.edit_ali_custom_url.setPlaceholderText(t("tts.ali_custom_url_placeholder"))
+        self._sync_ali_endpoint_mode_ui()
+        self._update_ali_url_preview()
+
+        self.lbl_ali_key.setText(t("brain.field_api_key"))
+        self.edit_ali_key.setPlaceholderText(t("tts.ali_key_placeholder"))
+        self.btn_toggle_ali_key.setText(
+            t("common.hide") if self.btn_toggle_ali_key.isChecked() else t("common.show")
+        )
+        self.lbl_ali_model.setText(t("tts.oai_field_model"))
+        if self.combo_ali_model.lineEdit() is not None:
+            self.combo_ali_model.lineEdit().setPlaceholderText(t("tts.ali_model_placeholder"))
+        self.lbl_ali_voice.setText(t("tts.oai_field_voice"))
+        if self.combo_ali_voice.lineEdit() is not None:
+            self.combo_ali_voice.lineEdit().setPlaceholderText(t("tts.ali_voice_placeholder"))
+        if self.btn_fetch_ali_voices.isEnabled():
+            self.btn_fetch_ali_voices.setText(t("tts.ali_btn_fetch_voices"))
+        else:
+            self.btn_fetch_ali_voices.setText(t("common.fetching"))
+        self.btn_fetch_ali_voices.setToolTip(t("tts.ali_fetch_voices_tip"))
+        cur_ali_model = self.combo_ali_model.currentText().strip() or ALIYUN_TTS_MODELS[0]
+        cur_ali_voice = self._extract_combo_voice_id(self.combo_ali_voice)
+        self._refresh_ali_voice_combo(cur_ali_model, preserve_voice=cur_ali_voice, allow_auto_switch=False)
+        self.lbl_ali_params.setText(t("tts.ali_field_params"))
+        self.lbl_ali_fmt.setText(t("tts.ali_field_format"))
+        self.lbl_ali_timeout.setText(t("tts.ali_field_timeout"))
+        self.spin_ali_timeout.setSuffix(t("common.unit_sec"))
+        self.spin_ali_timeout.setToolTip(t("tts.ali_timeout_tip"))
+
+        self.card_ali_adv.set_title(t("tts.ali_adv_title"))
+        self.lbl_ali_instruction.setText(t("tts.ali_field_instruction"))
+        self.edit_ali_instruction.setPlaceholderText(t("tts.ali_instruction_placeholder"))
+        self.lbl_ali_inst_hint.setText(t("tts.ali_instruction_hint"))
+        self.lbl_ali_lang.setText(t("tts.ali_field_lang"))
+        self.combo_ali_lang.blockSignals(True)
+        for i in range(self.combo_ali_lang.count()):
+            code = str(self.combo_ali_lang.itemData(i) or "")
+            self.combo_ali_lang.setItemText(i, t("tts.ali_lang_auto") if not code else code)
+        self.combo_ali_lang.blockSignals(False)
+        self.lbl_ali_sr.setText(t("tts.ali_field_sr"))
+        self.combo_ali_sr.blockSignals(True)
+        for i in range(self.combo_ali_sr.count()):
+            sr = int(self.combo_ali_sr.itemData(i) or 0)
+            self.combo_ali_sr.setItemText(i, t("tts.ali_sr_default") if sr == 0 else f"{sr} Hz")
+        self.combo_ali_sr.blockSignals(False)
+        self.lbl_ali_md.setText(t("tts.ali_field_md_filter"))
+        self.lbl_ali_md_hint.setText(t("tts.ali_md_filter_hint"))
+        self.btn_ali_manage_voices.setText(t("tts.ali_btn_manage_voices"))
+        self.btn_ali_manage_voices.setToolTip(t("tts.ali_btn_manage_voices_tip"))
+        self._update_ali_adv_summary()
+        self.tts_stack.sync_height()
 
         # Page 3: 外观立绘
         self.card_skin_tools.set_title(t("skins.tools_title"))
@@ -3124,7 +4258,9 @@ class ControlPanel(QMainWindow):
             return
 
         if models_url:
-            self._models_cache[("tts" if is_tts else "chat", models_url)] = list(models)
+            # 统一使用剥离查询串的归一化 models_url 做缓存键，避免 ?type=audio 等参数导致切渠道缓存失效
+            cache_url = models_url.split("?", 1)[0]
+            self._models_cache[("tts" if is_tts else "chat", cache_url)] = list(models)
         current_text = combo.currentText().strip()
         self._populate_model_combo(combo, models, current_text)
         self.append_log(
@@ -3144,6 +4280,10 @@ class ControlPanel(QMainWindow):
         used_fallback: bool,
         message: str,
         ok: bool,
+        warning_code: str = "",
+        cloud_count: int = 0,
+        preset_count: int = 0,
+        voice_labels: Optional[Dict[str, str]] = None,
     ) -> None:
         self.btn_fetch_oai_tts_voices.setEnabled(True)
         self.btn_fetch_oai_tts_voices.setText(t("tts.oai_btn_fetch_voices"))
@@ -3153,13 +4293,31 @@ class ControlPanel(QMainWindow):
             self.toast.error(t("tts.toast_fetch_voices_fail", err=message[:64]))
             return
 
+        if isinstance(voice_labels, dict) and voice_labels:
+            self._oai_voice_labels.update(voice_labels)
+
         if cache_key and voices:
             self._oai_voices_cache[cache_key] = list(voices)
 
-        current_text = self.combo_oai_tts_voice.currentText().strip()
-        self._populate_model_combo(self.combo_oai_tts_voice, voices, current_text)
+        current_text = self._extract_combo_voice_id(self.combo_oai_tts_voice)
+        self._populate_oai_voice_combo(voices, current_text)
 
-        if used_fallback:
+        if warning_code == "sf_no_key":
+            note = t("tts.toast_sf_voices_no_key", count=preset_count or len(voices))
+            self.append_log("WARN", f"[获取音色/硅基流动] {note}")
+            self.toast.warning(note, duration_ms=3400)
+        elif warning_code == "sf_auth_failed":
+            note = t("tts.toast_sf_voices_auth_fail", count=preset_count or len(voices))
+            self.append_log("WARN", f"[获取音色/硅基流动] {note}（详情：{message}）")
+            self.toast.warning(note, duration_ms=3600)
+        elif warning_code == "sf_ok":
+            note = t("tts.toast_sf_voices_ok", cloud=cloud_count, preset=preset_count)
+            self.append_log(
+                "INFO",
+                f"[获取音色/硅基流动] 成功加载 {cloud_count} 个云端参考音色 + {preset_count} 个官方预设（来源：{source_url}）",
+            )
+            self.toast.success(note)
+        elif used_fallback:
             note = t("tts.toast_fetch_voices_fallback")
             self.append_log("INFO", f"[获取音色/OpenAI TTS] {message or note}（共 {len(voices)} 个通用音色）")
             self.toast.info(note, duration_ms=3200)
@@ -3173,6 +4331,52 @@ class ControlPanel(QMainWindow):
         if self.isVisible():
             self.combo_oai_tts_voice.setFocus()
             self.combo_oai_tts_voice.showPopup()
+
+    def show_fetched_aliyun_voices(
+        self,
+        items: List[Any],
+        endpoint: str,
+        error_msg: str,
+        ok: bool,
+    ) -> None:
+        self.btn_fetch_ali_voices.setEnabled(True)
+        self.btn_fetch_ali_voices.setText(t("tts.ali_btn_fetch_voices"))
+
+        model = self.combo_ali_model.currentText().strip() or ALIYUN_TTS_MODELS[0]
+        cur_voice = self._extract_combo_voice_id(self.combo_ali_voice)
+
+        if not ok:
+            self._refresh_ali_voice_combo(model, preserve_voice=cur_voice, allow_auto_switch=False)
+            self.append_log("ERROR", f"[获取音色/阿里云百炼] {error_msg}")
+            self.toast.error(t("tts.ali_toast_fetch_voices_fail", err=error_msg[:64]))
+            return
+
+        parsed = [it for it in items if isinstance(it, AliyunCustomVoiceItem)]
+        cache_key = endpoint or self._get_ali_customization_cache_key()
+        if cache_key:
+            self._ali_custom_voices_cache[cache_key] = parsed
+
+        self._refresh_ali_voice_combo(model, preserve_voice=cur_voice, allow_auto_switch=False)
+        matched_cloud = sum(
+            1 for it in parsed if (not it.target_model) or it.target_model == model
+        )
+        sys_count = len(get_aliyun_system_voices(model))
+        self.append_log(
+            "INFO",
+            f"[获取音色/阿里云百炼] 拉取到 {len(parsed)} 个云端自定义音色"
+            f"（当前模型 {model} 匹配 {matched_cloud} 个 + 系统音色 {sys_count} 个，来源：{endpoint}）",
+        )
+        self.toast.success(
+            t(
+                "tts.ali_toast_fetch_voices_ok",
+                cloud=matched_cloud,
+                sys=sys_count,
+                total=len(parsed),
+            )
+        )
+        if self.isVisible():
+            self.combo_ali_voice.setFocus()
+            self.combo_ali_voice.showPopup()
 
     def show_windows_voices(self, voices: List[Any], error_msg: str, silent: bool = False) -> None:
         self.btn_refresh_win_voices.setEnabled(True)
