@@ -4,7 +4,7 @@
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#快速上手)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](#方式二从源码运行)
 
-> 🌐 **国内免翻墙直链下载官网**：[https://22339999.xyz/aipet/](https://22339999.xyz/aipet/)（免网盘 · 自动同步最新版 ZIP / APK）  
+> 🌐 **国内免翻墙直链下载官网**：[https://mewpix.com/aipet/](https://mewpix.com/aipet/)（免网盘 · 自动同步最新版 ZIP / APK）
 > 📱 **Android 手机版传送门**：[AIpet-Android (安卓移动端)](https://github.com/mohu-max/AIpet-Android)
 
 一款轻量、高颜值的 Windows 桌面 AI 看屏陪玩桌宠：定时观察你的电脑屏幕并用你喜欢的性格随口吐槽、支持主动聊天、开箱即用的离线系统语音、通用 OpenAI 兼容视觉大模型（VLM）与语音合成（TTS），以及可视化立绘换装。
@@ -32,7 +32,7 @@
 ## 🔒 隐私与数据安全说明
 
 - **截屏全程仅在内存中处理，不写入本地磁盘**：`screen_watcher.py` 通过 `mss` 抓取画面后直接在内存（`io.BytesIO`）中完成缩放、JPEG 压缩与 Base64 编码，不在硬盘保存任何历史截图文件。
-- **零遥测、匿名只读版本查询**：本项目不含任何数据收集、使用埋点或第三方中转逻辑。截图与对话上下文**仅直接发送至你在「大脑模型」中自行配置的 VLM API 接口**（若配置本地多模态模型，则数据完全不出本机）。软件启动时仅发起一次**匿名只读版本查询请求**（优先 `22339999.xyz/aipet/version.json`，失败自动回退 GitHub Releases API，不携带任何用户数据、截图或配置信息），仅用于新版本更新提醒。
+- **零遥测、匿名只读版本查询**：本项目不含任何数据收集、使用埋点或第三方中转逻辑。截图与对话上下文**仅直接发送至你在「大脑模型」中自行配置的 VLM API 接口**（若配置本地多模态模型，则数据完全不出本机）。软件启动时仅发起一次**匿名只读版本查询请求**（优先 `mewpix.com/aipet/version.json`，失败自动回退 GitHub Releases API，不携带任何用户数据、截图或配置信息），仅用于新版本更新提醒。
 - **临时语音即用即删**：TTS 合成产生的临时音频在预加载入内存后（或发生异常/取消时）会立刻删除清理，不长期堆积临时文件。
 - **配置与记忆本地保管**：你的 API Key、个性化设置与持久化对话记忆仅保存在程序同级目录的 `config.json` 与 `memory.json` 中（均已被 `.gitignore` 忽略），请注意妥善保管，切勿将包含真实 Key 或私人对话的本地文件上传至公开仓库。
 

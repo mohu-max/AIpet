@@ -3816,7 +3816,7 @@ class ControlPanel(QMainWindow):
             target_url = (
                 "https://github.com/mohu-max/AIpet/releases/latest"
                 if get_language() == LANG_EN
-                else "https://22339999.xyz/aipet/"
+                else "https://mewpix.com/aipet/"
             )
         opened = QDesktopServices.openUrl(QUrl(target_url))
         if not opened:

@@ -10,9 +10,9 @@ import httpx
 
 from config import APP_NAME, APP_VERSION, GITHUB_REPO
 
-PRIMARY_UPDATE_URL = "https://22339999.xyz/aipet/version.json"
+PRIMARY_UPDATE_URL = "https://mewpix.com/aipet/version.json"
 FALLBACK_GITHUB_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-DEFAULT_ZH_DOWNLOAD_URL = "https://22339999.xyz/aipet/"
+DEFAULT_ZH_DOWNLOAD_URL = "https://mewpix.com/aipet/"
 DEFAULT_EN_DOWNLOAD_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 UPDATE_TIMEOUT_SEC = 8.0
 

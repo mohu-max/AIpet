@@ -38,7 +38,7 @@ BUNDLE_BUILTIN_SKINS_DIR = BUNDLE_DIR / "assets" / "builtin_skins"
 CRASH_LOG_PATH = BASE_DIR / "aipet_crash.log"
 
 APP_NAME = "AIpet"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 GITHUB_REPO = "mohu-max/AIpet"
 
 PET_SCALE_MIN = 30

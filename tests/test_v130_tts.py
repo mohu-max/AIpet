@@ -86,8 +86,8 @@ def _make_mock_httpx_response(
 
 
 class TestConfigBackwardCompatAndV130(unittest.TestCase):
-    def test_app_version_is_1_3_0(self) -> None:
-        self.assertEqual(APP_VERSION, "1.3.0")
+    def test_app_version_is_1_3_1(self) -> None:
+        self.assertEqual(APP_VERSION, "1.3.1")
 
     def test_legacy_v120_config_migrates_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:
